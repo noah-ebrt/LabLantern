@@ -1,6 +1,8 @@
 """KI-Frühwarnung (Phase 6). Abnahme: Testmeldung wird klassifiziert; falscher API-Key ergibt `unklar` statt Lücke."""
 import json
 import time
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from types import SimpleNamespace
 
 import pytest
@@ -10,13 +12,25 @@ from app import earlywarning as ew
 from app.models import EarlyWarning, Finding, System
 from tests.test_scan_flow import ctx, make_system  # noqa: F401 (Fixture)
 
+# Einträge älter als ew.MAX_ITEM_DAYS gehen nie an die KI: feste Daten ließen diese Tests nach 30 Tagen scheitern.
+D0 = datetime.now(timezone.utc).replace(hour=10, minute=0, second=0, microsecond=0) - timedelta(days=5)
+
+
+def day(offset: int = 0) -> str:
+    return (D0 + timedelta(days=offset)).strftime("%Y-%m-%d")
+
+
+def rfc(hour: int = 10) -> bytes:
+    return format_datetime(D0.replace(hour=hour), usegmt=True).encode()
+
+
 RSS = b"""<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>
 <item><guid>gl-1</guid><title>GitLab Critical Patch Release: 19.5.2</title><link>https://example.org/gl</link>
-<pubDate>Sat, 25 Oct 2026 10:00:00 GMT</pubDate><description><![CDATA[<p>Fixes CVE-2026-110264 in GitLab CE/EE.</p>]]></description></item>
+<pubDate>""" + rfc() + b"""</pubDate><description><![CDATA[<p>Fixes CVE-2026-110264 in GitLab CE/EE.</p>]]></description></item>
 <item><guid>x-2</guid><title>Unrelated vendor fixes printer bug</title><link>https://example.org/x</link><description>nothing</description></item>
 </channel></rss>"""
 ATOM = b"""<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>a1</id><title>Vaultwarden 1.37.5</title>
-<link href="https://example.org/vw"/><updated>2026-10-24T00:00:00Z</updated><summary>security fix</summary></entry></feed>"""
+<link href="https://example.org/vw"/><updated>""" + day(-1).encode() + b"""T00:00:00Z</updated><summary>security fix</summary></entry></feed>"""
 
 
 def test_parse_rss_and_atom_and_refuse_entities():
@@ -530,7 +544,7 @@ def test_refresh_with_research_needs_a_research_model(admin):
 
 TAILWORM = b"""<?xml version="1.0"?><rss version="2.0"><channel><title>THN</title>
 <item><guid>thn-1</guid><title>Tailworm: 11 Tailscale Flaws Let Attackers Gain Root via Tailscale SSH</title>
-<link>https://thehackernews.com/2026/10/tailworm.html</link><pubDate>Sun, 25 Oct 2026 08:00:00 GMT</pubDate>
+<link>https://thehackernews.com/2026/10/tailworm.html</link><pubDate>""" + rfc(8) + b"""</pubDate>
 <description>A race in Unix socket forwarding of Tailscale SSH gives root. No fix yet; disable Tailscale SSH.</description></item>
 <item><guid>thn-2</guid><title>Botnet abuses misconfigured servers</title><link>https://thehackernews.com/x</link>
 <description>The loader is fetched with curl and sudo is abused on Ubuntu hosts.</description></item>
@@ -731,8 +745,8 @@ def test_web_research_adds_new_items_once_and_skips_known_ones(ctx, pi_host):
 
     found = {"advisories": [
         {"title": "Tailscale security bulletin TS-2026-007", "url": "https://tailscale.com/security-bulletins#ts-2026-007",
-         "published": "2026-10-25", "summary": "Tailscale SSH socket forwarding race gives root.", **TAILWORM_FACTS},
-        {"title": "Unrelated product flaw", "url": "https://example.org/other", "published": "2026-10-25",
+         "published": day(), "summary": "Tailscale SSH socket forwarding race gives root.", **TAILWORM_FACTS},
+        {"title": "Unrelated product flaw", "url": "https://example.org/other", "published": day(),
          "summary": "x", **{**TAILWORM_FACTS, "products": [{"product": "Foo", "affected": [], "fixed_versions": []}]}},
     ]}
     with ctx.session_factory() as s:
@@ -890,11 +904,11 @@ def test_classify_commits_after_every_advisory(ctx, gitlab_host):
 
 KEV = json.dumps({"vulnerabilities": [
     {"cveID": "CVE-2026-110264", "vendorProject": "GitLab", "product": "GitLab CE/EE", "vulnerabilityName": "GitLab RCE",
-     "dateAdded": "2026-10-27", "shortDescription": "Remote code execution.", "requiredAction": "Apply updates."},
+     "dateAdded": day(2), "shortDescription": "Remote code execution.", "requiredAction": "Apply updates."},
     {"cveID": "nope", "vendorProject": "X"}]}).encode()
 
 NVD_GITLAB = {"vulnerabilities": [{"cve": {
-    "cisaExploitAdd": "2026-10-27",
+    "cisaExploitAdd": day(2),
     "metrics": {"cvssMetricV31": [{"cvssData": {"baseSeverity": "CRITICAL"}}]},
     "configurations": [{"nodes": [{"cpeMatch": [
         {"vulnerable": True, "criteria": "cpe:2.3:a:gitlab:gitlab:*:*:*:*:community:*:*:*",
@@ -1153,9 +1167,9 @@ def test_release_feeds_from_image_source_labels():
 
 
 RELEASES = b"""<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
-<entry><id>r1</id><title>19.5.2</title><link href="https://github.com/x/gitlab/releases/tag/19.5.2"/><updated>2026-10-28T00:00:00Z</updated>
+<entry><id>r1</id><title>19.5.2</title><link href="https://github.com/x/gitlab/releases/tag/19.5.2"/><updated>""" + day(3).encode() + b"""T00:00:00Z</updated>
 <content>Security release: fixes CVE-2026-110264.</content></entry>
-<entry><id>r2</id><title>19.5.1</title><link href="https://github.com/x/gitlab/releases/tag/19.5.1"/><updated>2026-10-27T00:00:00Z</updated>
+<entry><id>r2</id><title>19.5.1</title><link href="https://github.com/x/gitlab/releases/tag/19.5.1"/><updated>""" + day(2).encode() + b"""T00:00:00Z</updated>
 <content>Dark mode and faster pipelines.</content></entry></feed>"""
 
 
