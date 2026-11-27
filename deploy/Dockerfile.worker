@@ -1,7 +1,7 @@
 # Der Worker verarbeitet nicht vertrauenswürdige SBOMs. Deshalb: nur Python-Standardbibliothek (keine pip-Pakete),
 # Grype und OSV-Scanner in fester Version und kein Zugriff auf Datenbank, Master-Schlüssel oder Daten des Servers.
-# grype v0.121.2
-FROM anchore/grype@sha256:6a36234da13f9faa327306ac0b3dab3405cfa2b4eb20c8f904125a8707863913 AS grype-bin
+# grype v0.122.1
+FROM anchore/grype@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c AS grype-bin
 # osv-scanner v2.7.0 (2026-10-12), statisch gelinkt
 FROM ghcr.io/google/osv-scanner@sha256:4f3b7e2c64b9d38a5febc5a7e4a3dfef1d1362f726dea7a2ef4762b46469fcd0 AS osv-bin
 FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
