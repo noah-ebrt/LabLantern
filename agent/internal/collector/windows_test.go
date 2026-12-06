@@ -181,3 +181,37 @@ func TestWindowsSoftwareIsSortedAndClipped(t *testing.T) {
 		t.Fatalf("single = %+v", r.Software)
 	}
 }
+
+func TestWindowsHardwareDriversAndLastLogin(t *testing.T) {
+	r := Collect(winEnv(`{`+winOS+`,"reboot":false,"updates":[],"errors":{},
+		"drivers":{"title":"Intel Corporation - Display - 31.0.101.5186","class":"Display"},
+		"hardware":{"vendor":"Example Corp","model":"Desktop 1","memory":34359738368,"bios_vendor":"Example BIOS",
+			"bios_version":"F12","bios_date":"2021-06-01","cpu":"Example CPU 12 Cores   ","threads":24,
+			"gpus":{"name":"Example GPU","version":"32.0.15.6094","date":"2024-08-14"},
+			"boot":1764950400,"memory_free":17179869184,"disk_total":1000000000000,"disk_free":400000000000},
+		"ssh":{"message":"sshd: Accepted publickey for user from 192.0.2.10 port 50678 ssh2","at":1764900000},
+		"rdp":{"user":"user","origin":"192.0.2.11","at":1764990000}}`), "x")
+	hw := r.Hardware
+	if hw.Vendor != "Example Corp" || hw.BIOSDate != "2021-06-01" || hw.CPU != "Example CPU 12 Cores" || hw.CPUThreads != 24 ||
+		hw.MemoryBytes != 34359738368 || hw.Virtual || len(hw.GPUs) != 1 || hw.GPUs[0].DriverVersion != "32.0.15.6094" {
+		t.Errorf("hardware = %+v", hw)
+	}
+	if hw.UpdatesSource != "windows-update" || len(hw.Updates) != 1 || hw.Updates[0].Kind != "Display" {
+		t.Errorf("driver updates = %+v", hw.Updates)
+	}
+	// die jüngere Anmeldung gewinnt: hier Remotedesktop
+	if l := r.Stats.LastLogin; l == nil || l.Method != "rdp" || l.Origin != "192.0.2.11" || r.Stats.BootTime != 1764950400 {
+		t.Errorf("stats = %+v login %+v", r.Stats, l)
+	}
+}
+
+func TestWindowsDriverSearchErrorKeepsSecurityUpdates(t *testing.T) {
+	r := Collect(winEnv(`{`+winOS+`,"reboot":false,"updates":[],"errors":{"drivers":"0x80240438","hardware":"CIM failed"},
+		"hardware":{"vendor":"Microsoft Corporation","model":"Virtual Machine"}}`), "x")
+	if !r.SecurityUpdatesKnown || len(r.CollectionErrors) != 0 {
+		t.Errorf("security updates must stay known: %v", r.CollectionErrors)
+	}
+	if r.Hardware.UpdatesError != "0x80240438" || r.Hardware.Error != "CIM failed" || !r.Hardware.Virtual || r.Stats.LastLogin != nil {
+		t.Errorf("hardware = %+v", r.Hardware)
+	}
+}

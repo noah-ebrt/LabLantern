@@ -3,7 +3,8 @@ import { computed, onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { signedCommand } from '../commands.js'
 import { useLive } from '../live.js'
-import { fmtClockSec } from '../time.js'
+import { diskLabel, fmtBytes } from '../storage.js'
+import { fmtClockSec, hoursSince, timeAgo } from '../time.js'
 import EarlyWarningWatch from './EarlyWarningWatch.vue'
 import HostCoverage from './HostCoverage.vue'
 import Modal from './Modal.vue'
@@ -29,6 +30,28 @@ const QUERIES = [
 ]
 const commands = ref([])
 const cmdError = ref('')
+const copyState = ref('')
+const FINDINGS_MAX = 1000
+
+const RECENT_SHOWN = 3   // ältere Befehle erst auf Wunsch: Das Protokoll schob sonst Hardware und Container aus dem Blick
+const allCommands = ref(false)
+const shownCommands = computed(() => (allCommands.value ? commands.value : commands.value.slice(0, RECENT_SHOWN)))
+const active = computed(() => system.value?.status === 'active' && system.value.host_type !== 'collector')
+
+const hw = computed(() => system.value?.inventory?.hardware)
+const stats = computed(() => system.value?.inventory?.stats)
+const uptime = (bootTime) => { const h = hoursSince(bootTime); return h < 48 ? `${Math.floor(h)} h` : `${Math.floor(h / 24)} d` }
+// Arbeitsspeicher binär und mit einer Stelle: Linux meldet nutzbaren Speicher, 16 GiB verbaut zeigen sich als 15.5 GiB
+const ram = (bytes) => `${(bytes / 2 ** 30).toFixed(1)} GiB`
+const memoryUsed = computed(() => (hw.value?.memory_bytes && stats.value?.memory_available ? hw.value.memory_bytes - stats.value.memory_available : null))
+const diskUsed = computed(() => (stats.value?.disk_total ? Math.round((1 - stats.value.disk_free / stats.value.disk_total) * 100) : null))
+// "HP" und "HP EliteDesk 800" nicht doppelt nennen
+const machine = computed(() => {
+  const { vendor = '', model = '' } = hw.value || {}
+  return vendor && model.toLowerCase().startsWith(vendor.toLowerCase()) ? model : [vendor, model].filter(Boolean).join(' ')
+})
+// Nur ein Hinweis: Ob es ein neueres BIOS gibt, weiß der Hersteller (Ausbau B), nicht die Plattform
+const biosOld = computed(() => !!hw.value?.bios_date && !hw.value.virtual && hoursSince(hw.value.bios_date) > 2 * 8766)
 const versions = ref(null)       // Zeile je Image aus /api/versions (Registry-Abgleich)
 const containerMsg = ref('')
 
@@ -101,6 +124,20 @@ async function refresh() {
   }
 }
 
+// Alles, was LabLantern über den Host weiß, in einem Stück: Inventar, Abdeckung, Versionen, Befehle, offene Funde
+async function copyJson() {
+  try {
+    const [coverage, findings] = await Promise.all([api.get(`/api/systems/${props.systemId}/coverage`),
+      api.get(`/api/findings?system_id=${props.systemId}&limit=${FINDINGS_MAX}`)])
+    const data = { system: system.value, coverage, versions: versions.value, recent_actions: commands.value, open_findings: findings,
+      ...(findings.length === FINDINGS_MAX ? { open_findings_note: `only the ${FINDINGS_MAX} most severe` } : {}) }
+    await navigator.clipboard.writeText(JSON.stringify(data, null, 2))
+    copyState.value = 'Copied to the clipboard.'
+  } catch (e) {
+    copyState.value = `Copy failed: ${e.message}`
+  }
+}
+
 async function sendCommand(type, query = null) {
   cmdError.value = ''
   try {
@@ -143,49 +180,102 @@ useLive(['commands'], loadCommands)
     <div v-if="loading" class="empty">Loading system data…</div>
     <p v-else-if="error" class="message error" role="alert">{{ error }}</p>
     <div v-else-if="system">
-      <h2>System inventory: {{ system.name }}</h2>
-      <p class="subtitle">{{ system.inventory?.os_name }} · {{ windows ? 'Build' : 'Kernel' }} {{ system.inventory?.kernel }} ({{ system.inventory?.arch }})</p>
-      <p class="subtext">Problems also appear as <RouterLink :to="{ path: '/funde', query: { q: system.name } }" @click="emit('close')">findings</RouterLink>.</p>
+      <header class="host-head">
+        <div>
+          <h2>System inventory: {{ system.name }}</h2>
+          <p class="subtitle">{{ system.inventory?.os_name }} · {{ windows ? 'Build' : 'Kernel' }} {{ system.inventory?.kernel }} ({{ system.inventory?.arch }})</p>
+          <p class="subtext">Problems also appear as <RouterLink :to="{ path: '/funde', query: { q: system.name } }" @click="emit('close')">findings</RouterLink>.</p>
+        </div>
+        <div class="head-tools">
+          <span v-if="copyState" class="subtext" role="status">{{ copyState }}</span>
+          <button type="button" class="btn-sm" data-test="copy-json" @click="copyJson">Copy as JSON</button>
+        </div>
+      </header>
 
-      <template v-if="system.status === 'active' && system.host_type !== 'collector'">
-        <h3>Actions</h3>
+      <dl v-if="stats" class="vitals" data-test="stats">
+        <div v-if="stats.boot_time"><dt>Uptime</dt><dd>{{ uptime(stats.boot_time) }}</dd></div>
+        <div v-if="stats.load_avg?.length"><dt title="Load average over 1, 5 and 15 minutes">Load 1 · 5 · 15 min</dt><dd>{{ stats.load_avg.map((v) => v.toFixed(2)).join(' · ') }}</dd></div>
+        <div v-if="memoryUsed != null"><dt>Memory used</dt><dd>{{ ram(memoryUsed) }} <span class="of">of {{ ram(hw.memory_bytes) }}</span></dd></div>
+        <div v-if="diskUsed != null"><dt :title="windows ? 'System drive' : 'Root file system'">Disk used</dt>
+          <dd :class="{ full: diskUsed >= 90 }">{{ diskUsed }} % <span class="of">· {{ fmtBytes(stats.disk_free) }} free</span></dd></div>
+        <div class="login"><dt>Last remote login</dt>
+          <dd v-if="stats.last_login">{{ stats.last_login.user }} <span class="of">from</span> <span class="mono">{{ stats.last_login.origin }}</span><span class="of"> · {{ stats.last_login.method }}{{ stats.last_login.auth ? `/${stats.last_login.auth}` : '' }} · {{ timeAgo(stats.last_login.at) }}</span></dd>
+          <dd v-else class="of">none found</dd></div>
+      </dl>
+
+      <section v-if="active" class="host-section">
+        <div class="section-head">
+          <h3>Actions</h3>
+          <span :class="['badge', system.online ? 'ok' : 'neutral']" :title="system.online ? 'Answers within seconds' : ''">{{ system.online ? 'Agent connected' : 'Agent not connected' }}</span>
+        </div>
         <div class="cmd-bar">
           <button class="btn-sm primary" @click="sendCommand('report_now')">Report now</button>
           <button v-for="q in windows ? [] : QUERIES" :key="q.id" class="btn-sm secondary" @click="sendCommand('query', q.id)">{{ q.label }}</button>
-        </div>
-        <div class="cmd-bar">
-          <button v-if="system.agent_outdated" class="btn-sm" :disabled="busy(system)" title="Requires a passkey touch" @click="sendSigned('update_agent')">{{ system.pending_action === 'update_agent' ? 'Updating…' : `Update agent to v${update?.version}` }}</button>
           <button v-if="!windows" class="btn-sm btn-revoke" :disabled="busy(system)" title="Requires a passkey touch" @click="sendSigned('reboot')">{{ system.pending_action === 'reboot' ? 'Rebooting…' : 'Reboot host…' }}</button>
-          <span v-if="busy(system)" class="subtext">{{ busyLabel(system) }} Other actions unlock when the agent reports back.</span>
-          <span v-if="windows" class="subtext">The Windows agent only reports and updates itself: no reboot and no queries from here. An update needs a passkey touch, and the agent only accepts a release signed with this installation's key.</span>
-          <span v-else class="subtext">Reboot and update need a passkey touch; the agent verifies it itself.</span>
+          <button v-if="system.agent_outdated" class="btn-sm" :disabled="busy(system)" title="Requires a passkey touch" @click="sendSigned('update_agent')">{{ system.pending_action === 'update_agent' ? 'Updating…' : `Update agent to v${update?.version}` }}</button>
         </div>
-        <p class="subtext">
-          {{ system.online ? 'Agent connected: answers within seconds.' : 'Agent not connected right now (needs v0.7 or newer): commands expire after 5 minutes.' }}
-        </p>
+        <p v-if="busy(system)" class="subtext">{{ busyLabel(system) }} Other actions unlock when the agent reports back.</p>
+        <p v-if="!system.online" class="subtext">Agent not connected right now (needs v0.7 or newer): commands expire after 5 minutes.</p>
+        <p v-if="windows" class="subtext">The Windows agent only reports and updates itself: no reboot and no queries from here. An update needs a passkey touch, and the agent only accepts a release signed with this installation's key.</p>
+        <p v-else class="subtext">Reboot and update need a passkey touch; the agent verifies it itself.</p>
         <p v-if="cmdError" class="text-danger">{{ cmdError }}</p>
-      </template>
+      </section>
 
-      <HostCoverage :system-id="systemId" />
+      <div class="host-section"><HostCoverage :system-id="systemId" /></div>
 
-      <template v-if="commands.length && system.status === 'active' && system.host_type !== 'collector'">
+      <section v-if="commands.length && active" class="host-section">
         <h3>Recent actions</h3>
-        <div v-for="c in commands" :key="c.id" class="cmd-entry">
-          <div>
+        <div v-for="c in shownCommands" :key="c.id" class="cmd-entry">
+          <div class="status-line">
             <strong>{{ commandLabel(c) }}</strong>
             <span :class="['badge', c.status === 'done' ? 'ok' : ['failed', 'rejected', 'expired'].includes(c.status) ? 'danger' : '']">{{ c.status }}</span>
-            <span class="subtext">{{ c.created_by }} · {{ fmtClockSec(c.created_at) }}</span>
+            <span class="meta">{{ c.created_by }} · {{ fmtClockSec(c.created_at) }}</span>
           </div>
           <pre v-if="c.output" class="cmd">{{ c.output }}</pre>
         </div>
-      </template>
+        <button v-if="commands.length > RECENT_SHOWN" type="button" class="btn-sm" data-test="older-actions" @click="allCommands = !allCommands">
+          {{ allCommands ? 'Show fewer' : `Show ${commands.length - RECENT_SHOWN} older` }}</button>
+      </section>
 
-      <template v-if="system.inventory?.storage">
-        <h3>Storage</h3>
-        <StorageView :storage="system.inventory.storage" />
-      </template>
+      <section v-if="hw || system.inventory?.storage" class="host-section">
+        <h3>Hardware</h3>
+        <dl class="spec" data-test="hardware">
+          <template v-if="hw">
+            <dt>Machine</dt>
+            <dd><span class="status-line">{{ machine || '–' }} <span v-if="hw.virtual" class="badge neutral">virtual</span></span></dd>
+            <dt>BIOS</dt>
+            <dd><span class="status-line">{{ [hw.bios_vendor, hw.bios_version].filter(Boolean).join(' ') || '–' }}
+              <span v-if="hw.bios_date" class="of">· {{ hw.bios_date }}</span>
+              <span v-if="biosOld" class="badge warning" title="Firmware updates close security holes; look on the vendor's support page for a newer version">over 2 years old</span></span></dd>
+            <dt>CPU</dt>
+            <dd>{{ hw.cpu || '–' }} <span v-if="hw.cpu_threads" class="of">· {{ hw.cpu_threads }} threads</span></dd>
+            <dt>Memory</dt>
+            <dd>{{ hw.memory_bytes ? ram(hw.memory_bytes) : '–' }}</dd>
+            <template v-for="(g, i) in hw.gpus || []" :key="`gpu-${i}`">
+              <dt>GPU</dt>
+              <dd>{{ g.name }} <span class="of">{{ [g.driver, g.driver_version && `driver ${g.driver_version}`, g.driver_date].filter(Boolean).map((t) => `· ${t}`).join(' ') }}</span></dd>
+            </template>
+            <template v-if="hw.updates?.length">
+              <dt>Offered updates</dt>
+              <dd><ul class="plain"><li v-for="u in hw.updates" :key="u.name">{{ u.name }} <span v-if="u.available" class="mono">{{ u.current }} → {{ u.available }}</span></li></ul></dd>
+            </template>
+            <template v-if="Object.keys(hw.cpu_flaws || {}).length">
+              <dt>CPU flaws</dt>
+              <dd><details><summary>{{ Object.keys(hw.cpu_flaws).length }} reported by the kernel</summary>
+                <ul class="plain flaws"><li v-for="(state, name) in hw.cpu_flaws" :key="name" :class="{ vulnerable: /^vulnerable/i.test(state) }">
+                  <span class="mono">{{ name }}</span> <span class="of">{{ state }}</span></li></ul></details></dd>
+            </template>
+          </template>
+          <template v-if="system.inventory?.storage">
+            <dt>Storage</dt>
+            <dd v-if="system.inventory.storage.pools?.length"><StorageView :storage="system.inventory.storage" /></dd>
+            <dd v-else><ul class="plain"><li v-for="d in system.inventory.storage.disks" :key="d.name">{{ diskLabel(d) }}</li></ul></dd>
+          </template>
+        </dl>
+        <p v-if="hw?.error" class="text-danger">Hardware not fully readable: {{ hw.error }}</p>
+      </section>
 
-      <details v-if="windows && system.inventory?.software?.length" class="software" data-test="software">
+      <details v-if="windows && system.inventory?.software?.length" class="software host-section" data-test="software">
         <summary>Installed programs ({{ system.inventory.software.length }})</summary>
         <p class="subtext">Programs installed for all users. The well-known ones are watched by the early warning below; no vulnerability database covers Windows programs.</p>
         <div class="table-wrap">
@@ -200,7 +290,7 @@ useLive(['commands'], loadCommands)
         </div>
       </details>
 
-      <template v-if="!windows">
+      <section v-if="!windows" class="host-section">
       <h3>Containers ({{ system.inventory?.containers?.length || 0 }})</h3>
       <div class="cmd-bar">
         <span v-if="diff.missing.length" class="badge danger">missing: {{ diff.missing.join(', ') }}</span>
@@ -252,9 +342,9 @@ useLive(['commands'], loadCommands)
         </table>
       </div>
       <p v-else class="empty">No Docker containers reported.</p>
-      </template>
+      </section>
 
-      <EarlyWarningWatch :system-id="systemId" />
+      <div class="host-section"><EarlyWarningWatch :system-id="systemId" /></div>
     </div>
     <template #actions>
       <slot name="actions" />
@@ -263,12 +353,41 @@ useLive(['commands'], loadCommands)
 </template>
 
 <style scoped>
-.software { margin: 1rem 0; }
-.software summary { cursor: pointer; font-weight: 600; }
+.host-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 0.75rem 1rem; }
+.head-tools { display: flex; align-items: center; gap: 0.75rem; }
+.head-tools .subtext { margin: 0; }
+/* Abschnitte: Haarlinie, oben mehr Luft als unter der Überschrift */
+.host-section { margin-top: 1.5rem; border-top: 1px solid var(--line); }
+.section-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin: 1.25rem 0 0.75rem; }
+.section-head h3 { margin: 0; }
+.cmd-bar + .subtext, .subtext + .subtext { margin-top: 0.5rem; }
+/* Kennzahlen: ein eingelassenes Band, kleine Beschriftung über dem Wert */
+.vitals { display: flex; flex-wrap: wrap; gap: 0.75rem 2rem; margin: 1.25rem 0 0; padding: 0.75rem 1rem;
+          background: var(--ground); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.vitals dt { font-size: 0.6875rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.vitals dd { margin: 0.25rem 0 0; font-size: 0.875rem; color: var(--text); white-space: nowrap; }
+.vitals .login { min-width: 0; }
+.vitals .login dd { white-space: normal; overflow-wrap: anywhere; }
+.vitals .full { color: var(--warn); }
+.of { color: var(--muted); }
+.meta { font-size: 0.75rem; color: var(--muted); }
+/* Hardware: Schlüssel und Wert je Zeile, Trennlinien wie die Abdeckung */
+.spec { display: grid; grid-template-columns: 9rem minmax(0, 1fr); margin: 0; font-size: 0.875rem; }
+.spec dt, .spec dd { padding: 0.5rem 0; border-bottom: 1px solid var(--line); }
+.spec dt { color: var(--muted); font-size: 0.8125rem; }
+.spec dd { margin: 0; color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+.spec > dt:last-of-type, .spec > dd:last-of-type { border-bottom: none; }
+.spec summary { cursor: pointer; }
+.plain { list-style: none; margin: 0; padding: 0; }
+.plain li + li { margin-top: 0.25rem; }
+.flaws { margin-top: 0.5rem; }
+.flaws .vulnerable .of { color: var(--warn); }
+@media (max-width: 640px) {
+  .spec { grid-template-columns: 6.5rem minmax(0, 1fr); }
+}
+.software summary { cursor: pointer; font-weight: 600; padding-top: 1.25rem; }
 .cmd-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0 0 0.5rem; }
-.cmd-bar + .subtext { margin-top: 0.75rem; }
-.cmd-entry { margin: 0.75rem 0; }
-.cmd-entry .badge { margin: 0 0.5rem; }
+.cmd-entry { margin: 0 0 1rem; }
 .cmd-bar .badge { align-self: center; }
 .chk { display: inline-flex; flex-direction: row; align-items: center; margin-left: 0.25rem; gap: 0.25rem; font-size: 0.8125rem; color: var(--muted); }
 .chk input, td input[type=checkbox] { width: auto; margin: 0; }

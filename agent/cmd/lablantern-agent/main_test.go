@@ -166,6 +166,7 @@ func fakeEnv() collector.Env {
 			return nil, errors.New("nope")
 		},
 		Exists: func(p string) bool { return false },
+		Glob:   func(string) ([]string, error) { return nil, nil },
 		LookPath: func(n string) (string, error) {
 			if n == "dpkg-query" {
 				return "/x", nil

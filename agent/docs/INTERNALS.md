@@ -39,7 +39,7 @@ with root rights have no network and treat everything the daemon gives them as u
 | Role | Sub-command | User | Network | What it may do |
 |---|---|---|---|---|
 | Daemon | `daemon` | `lablantern` | yes (IPv4/6 only) | write only `/run/lablantern`, read `/etc/lablantern` (group) |
-| Collector | `collect-job` | root (only `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE`) | **no** (`PrivateNetwork`, only `AF_UNIX`) | read the system and the Docker socket; write `/run/lablantern-out` |
+| Collector | `collect-job` | root (only `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE`) | **no** (`PrivateNetwork`, only `AF_UNIX`) | read the system and the Docker socket (since 0.22 also hardware, CPU flaws, the last SSH login from the journal and, where installed, `fwupdmgr get-updates` over D-Bus); write `/run/lablantern-out` |
 | Action handler | `action-job` | root (full) | **no** | reboot, `dpkg`/`rpm`, write `/etc/lablantern/passkeys.json`, `/var/lib/lablantern-action` |
 | Admin CLI | `setup`, `enroll`, `scan` | root (run by hand) | yes | write the configuration |
 
@@ -262,7 +262,7 @@ as LocalService and got `E_ACCESSDENIED`); `install` switches such a service ove
 
 | Topic | Windows |
 |---|---|
-| Inventory | `collector/windows.go`: one fixed PowerShell script (`-EncodedCommand`), read-only: version from the registry, pending updates from the Windows Update search, reboot flags, antivirus (`Get-MpComputerStatus`, Windows Security Center) and firewall profiles, programs from the machine-wide Uninstall keys. Output is Base64 over UTF-8 JSON. The agent sends facts (`protection`, `software`); the master judges them and picks the watched programs (`WINDOWS_SOFTWARE` in `earlywarning.py`). No packages, containers or storage. |
+| Inventory | `collector/windows.go`: one fixed PowerShell script (`-EncodedCommand`), read-only: version from the registry, pending updates from the Windows Update search, reboot flags, antivirus (`Get-MpComputerStatus`, Windows Security Center) and firewall profiles, programs from the machine-wide Uninstall keys; since 0.22 hardware (CIM), a separate Windows Update search for drivers and the last SSH/Remote Desktop login from the event logs. Output is Base64 over UTF-8 JSON. The agent sends facts (`protection`, `software`, `hardware`, `stats`); the master judges them and picks the watched programs (`WINDOWS_SOFTWARE` in `earlywarning.py`). No packages, containers or storage. |
 | What counts as a security update | classification "Security Updates" or "Critical Updates" (by ID, names are localized) or an MSRC severity |
 | Install | `setup`/`enroll` call `install()` in `main_windows.go`: copy the exe to `%ProgramFiles%\LabLantern`, create the service, restart rule, start. `install` and `uninstall` are also sub-commands. |
 | Configuration | `%ProgramData%\LabLantern`, recreated and locked down (`config.Restrict`: SYSTEM and administrators only) by `config.prepareDir` before the token is written (any user may create directories under `%ProgramData%`) |

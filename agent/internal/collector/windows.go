@@ -18,7 +18,9 @@ import (
 // bekannten unter ihnen mit der Frühwarnung ab. Programme, die nur ein Benutzer für sich installiert hat, fehlen:
 // Ihre Registry ist nur geladen, solange er angemeldet ist, die Liste würde mit jeder Anmeldung wechseln.
 //
-// Das Skript liest nur (Registry, Suche des Windows-Update-Agenten, Zustand von Defender und Firewall). Die Suche braucht das Konto LocalSystem:
+// Ab 0.22 dazu Hardware (CIM), von Windows Update angebotene Treiber und die letzte SSH- oder Remotedesktop-Anmeldung.
+//
+// Das Skript liest nur (Registry, CIM, Ereignisprotokolle, Suche des Windows-Update-Agenten, Zustand von Defender und Firewall). Die Suche braucht das Konto LocalSystem:
 // Einem Dienstkonto ohne Rechte verweigert Windows Update sie (E_ACCESSDENIED). Die Ausgabe ist
 // Base64 über UTF-8-JSON, damit die Codepage der Konsole Umlaute in Update-Titeln nicht zerstört.
 const windowsScript = `$ErrorActionPreference = 'Stop'
@@ -81,6 +83,38 @@ try {
   }
   $out.software = @($apps.Values)
 } catch { $out.errors.software = "$_" }
+try {
+  $found = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='Driver'")
+  $list = @()
+  foreach ($u in $found.Updates) { $list += @{ title = "$($u.Title)"; class = "$($u.DriverClass)" } }
+  $out.drivers = $list
+} catch { $out.errors.drivers = "$_" }
+try {
+  $cs = Get-CimInstance Win32_ComputerSystem
+  $bios = Get-CimInstance Win32_BIOS
+  $os = Get-CimInstance Win32_OperatingSystem
+  $cpu = @(Get-CimInstance Win32_Processor)
+  $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($env:SystemDrive)'"
+  $out.hardware = @{
+    vendor = "$($cs.Manufacturer)"; model = "$($cs.Model)"; memory = [long]$cs.TotalPhysicalMemory
+    bios_vendor = "$($bios.Manufacturer)"; bios_version = "$($bios.SMBIOSBIOSVersion)"
+    bios_date = "$(if ($bios.ReleaseDate) { $bios.ReleaseDate.ToString('yyyy-MM-dd') })"
+    cpu = "$($cpu[0].Name)".Trim(); threads = [int]($cpu | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+    gpus = @(Get-CimInstance Win32_VideoController | ForEach-Object {
+      @{ name = "$($_.Name)"; version = "$($_.DriverVersion)"; date = "$(if ($_.DriverDate) { $_.DriverDate.ToString('yyyy-MM-dd') })" }
+    })
+    boot = ([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds(); memory_free = [long]$os.FreePhysicalMemory * 1024
+    disk_total = [long]$disk.Size; disk_free = [long]$disk.FreeSpace
+  }
+} catch { $out.errors.hardware = "$_" }
+try {
+  $e = Get-WinEvent -LogName 'OpenSSH/Operational' -MaxEvents 1000 | Where-Object { $_.Message -like '*Accepted *' } | Select-Object -First 1
+  if ($e) { $out.ssh = @{ message = "$($e.Message)"; at = ([DateTimeOffset]$e.TimeCreated).ToUnixTimeSeconds() } }
+} catch { }
+try {
+  $e = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational'; Id = 1149 } -MaxEvents 1
+  $out.rdp = @{ user = "$($e.Properties[0].Value)"; origin = "$($e.Properties[2].Value)"; at = ([DateTimeOffset]$e.TimeCreated).ToUnixTimeSeconds() }
+} catch { }
 [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($out | ConvertTo-Json -Depth 6 -Compress)))
 `
 
@@ -162,7 +196,76 @@ type winInventory struct {
 	AV       winList[winAV]        `json:"av"`
 	Firewall winList[winProfile]   `json:"firewall"`
 	Software winList[SoftwareInfo] `json:"software"`
-	Errors   map[string]string     `json:"errors"`
+	Drivers  winList[winDriver]    `json:"drivers"`
+	Hardware *winHardware          `json:"hardware"`
+	SSH      *struct {
+		Message string `json:"message"`
+		At      int64  `json:"at"`
+	} `json:"ssh"`
+	RDP *struct {
+		User   string `json:"user"`
+		Origin string `json:"origin"`
+		At     int64  `json:"at"`
+	} `json:"rdp"`
+	Errors map[string]string `json:"errors"`
+}
+
+type winDriver struct {
+	Title string `json:"title"`
+	Class string `json:"class"`
+}
+
+type winHardware struct {
+	Vendor      string          `json:"vendor"`
+	Model       string          `json:"model"`
+	Memory      int64           `json:"memory"`
+	BIOSVendor  string          `json:"bios_vendor"`
+	BIOSVersion string          `json:"bios_version"`
+	BIOSDate    string          `json:"bios_date"`
+	CPU         string          `json:"cpu"`
+	Threads     int             `json:"threads"`
+	GPUs        winList[winGPU] `json:"gpus"`
+	Boot        int64           `json:"boot"`
+	MemoryFree  int64           `json:"memory_free"`
+	DiskTotal   int64           `json:"disk_total"`
+	DiskFree    int64           `json:"disk_free"`
+}
+
+type winGPU struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Date    string `json:"date"`
+}
+
+var virtualModel = regexp.MustCompile(`(?i)virtual|vmware|qemu|kvm|xen|parallels|bochs`)
+
+// hardware: Fakten, angebotene Treiber und die letzte Fernanmeldung (SSH oder Remotedesktop, die jüngere).
+// Die Treibersuche ist eine eigene Suche mit eigenem Fehler: Scheitert sie, bleiben die Sicherheitsupdates gültig.
+func (inv winInventory) hardware() (*Hardware, *Stats) {
+	hw := &Hardware{Updates: []DriverUpdate{}, UpdatesSource: "windows-update",
+		UpdatesError: clip(inv.Errors["drivers"], 250), Error: clip(inv.Errors["hardware"], 250)}
+	for _, d := range inv.Drivers[:min(len(inv.Drivers), 100)] {
+		hw.Updates = append(hw.Updates, DriverUpdate{Name: clip(d.Title, 200), Kind: clip(d.Class, 60)})
+	}
+	st := &Stats{}
+	if h := inv.Hardware; h != nil {
+		hw.Vendor, hw.Model, hw.MemoryBytes = clip(h.Vendor, 100), clip(h.Model, 100), max(h.Memory, 0)
+		hw.Virtual = virtualModel.MatchString(h.Vendor + " " + h.Model)
+		hw.BIOSVendor, hw.BIOSVersion, hw.BIOSDate = clip(h.BIOSVendor, 100), clip(h.BIOSVersion, 100), clip(h.BIOSDate, 10)
+		hw.CPU, hw.CPUThreads = clip(strings.TrimSpace(h.CPU), 100), max(h.Threads, 0)
+		for _, g := range h.GPUs[:min(len(h.GPUs), 10)] {
+			hw.GPUs = append(hw.GPUs, GPU{Name: clip(g.Name, 100), DriverVersion: clip(g.Version, 60), DriverDate: clip(g.Date, 10)})
+		}
+		st.BootTime, st.MemoryAvailable = max(h.Boot, 0), max(h.MemoryFree, 0)
+		st.DiskTotal, st.DiskFree = max(h.DiskTotal, 0), max(h.DiskFree, 0)
+	}
+	if inv.SSH != nil {
+		st.LastLogin = sshLogin(inv.SSH.Message, inv.SSH.At)
+	}
+	if rdp := inv.RDP; rdp != nil && (st.LastLogin == nil || rdp.At > st.LastLogin.At) {
+		st.LastLogin = &Login{User: clip(rdp.User, 60), Origin: clip(rdp.Origin, 60), Method: "rdp", At: rdp.At}
+	}
+	return hw, st
 }
 
 // Eintrag des Windows-Sicherheitscenters (nur auf Clients): productState ist ein Bitfeld, 0x1000 heißt
@@ -382,6 +485,7 @@ func parseWindows(out []byte, r *HostReport) {
 	r.RebootRequired = inv.Reboot
 	r.Protection = inv.protection()
 	r.Software = inv.software()
+	r.Hardware, r.Stats = inv.hardware()
 }
 
 func collectWindows(env Env, r *HostReport) {

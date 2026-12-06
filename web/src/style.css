@@ -103,7 +103,7 @@ code, .mono { font-family: var(--mono); font-size: 0.86em; }
   color: var(--muted); padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line); white-space: nowrap;
 }
 .data-table td { padding: 0.75rem; border-bottom: 1px solid var(--line); vertical-align: middle; color: var(--text-2); }
-.data-table tbody tr:last-child td { border-bottom: none; }
+.data-table tbody tr:last-child > * { border-bottom: none; }
 .data-table tbody tr { transition: background-color 0.15s; }
 .data-table tbody tr:hover { background: var(--surface-2); }
 /* Zeile öffnet Details (Übersicht, Systeme): ganze Zeile klickbar, mit Tastatur erreichbar, Name unterstrichen */

@@ -16,8 +16,10 @@ export const CHECKS = [
   ['images', 'Container images'],
   ['versionen', 'Versions'],
 ]
-// Host-Ansicht: zusätzlich Prüfungen, die nur manche Hosts haben (Windows: Virenschutz und Firewall)
-export const HOST_CHECKS = [...CHECKS.slice(0, 3), ['schutz', 'Protection'], ...CHECKS.slice(3)]
+// Host-Ansicht: zusätzlich Prüfungen, die nur manche Hosts haben (Windows: Virenschutz und Firewall; Agent-Hosts:
+// Treiber/Firmware und CPU-Lücken)
+export const HOST_CHECKS = [...CHECKS.slice(0, 3), ['schutz', 'Protection'], ['treiber', 'Drivers & firmware'],
+  ['cpu', 'CPU flaws'], ...CHECKS.slice(3)]
 export const CHECK_NAMES = Object.fromEntries(HOST_CHECKS)
 export const checkClass = (s) => ({ ok: 'badge ok', fund: 'badge warning', fehler: 'badge danger' })[s] ?? 'badge neutral'
 

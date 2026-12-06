@@ -10,6 +10,9 @@ export function fmtBytes(n) {
 }
 
 export const STATE_TEXT = { ok: 'healthy', warn: 'warning', bad: 'failing', unknown: 'state unknown' }
+// Ein Laufwerk in einer Zeile: Tooltip der Symbole und Liste in der Host-Ansicht
+export const diskLabel = (d) => [d.name, d.model, fmtBytes(d.size), DISK_TYPE[d.type], d.temp != null ? `${d.temp} °C` : '',
+  STATE_TEXT[d.state] + (d.status && d.state !== 'ok' ? ` (${d.status})` : '')].filter(Boolean).join(' · ')
 export const DISK_TYPE = { hdd: 'HDD', ssd: 'SSD', nvme: 'NVMe' }
 
 // Pools mit ihren Laufwerken, dann die Laufwerke ohne Pool. Volumes haben keine eigenen Laufwerke.

@@ -16,6 +16,8 @@ FINISHED = ("success", "partial", "failed")
 
 CHECK_KEYS = ("paket_cve", "sicherheitsupdates", "reboot", "container", "images", "versionen")
 PROTECTION = "schutz"   # Virenschutz und Firewall: eine Prüfung nur für Windows-Hosts, keine Spalte der Matrix
+DRIVERS, CPU = "treiber", "cpu"   # Treiber/Firmware und CPU-Lücken: Prüfungen der Agent-Hosts, keine Spalten der Matrix
+UPDATE_SOURCES = {"windows-update": "Windows Update", "fwupd": "fwupd"}
 SIGNATURE_MAX_DAYS = 7
 SCANNER_SOURCES = ("grype", "osv", "both")
 
@@ -105,6 +107,41 @@ def protection_check(sys: System) -> tuple[str, str]:
         unknown = [f"{' and '.join(unknown)} could not be read" + (f" ({p['detail']})" if p.get("detail") else "")]
     status = "fund" if found else "fehler" if unknown else "ok"
     return (status, "; ".join(found + unknown + fine)[:500])
+
+
+def driver_check(sys: System) -> tuple[str, str]:
+    """Treiber- und Firmware-Updates, die die Plattform selbst anbietet (Windows Update, fwupd). Ohne Quelle nicht
+    prüfbar: "keine angeboten" hieße sonst "aktuell"."""
+    hw = json.loads(sys.inventory_json or "{}").get("hardware")
+    if not hw:
+        return ("na", "this agent version does not report it: update the agent")
+    source = UPDATE_SOURCES.get(hw.get("updates_source") or "")
+    if not source:
+        return ("na", "fwupd is not installed, so firmware is not checked; drivers come with the kernel (Package CVEs)")
+    if hw.get("updates_error"):
+        return ("fehler", f"{source} could not be queried: {hw['updates_error']}")
+    updates = hw.get("updates") or []
+    if not updates:
+        return ("ok", f"{source} offers no driver or firmware update")
+    names = ", ".join(u["name"] + (f" {u['current']} → {u['available']}" if u.get("available") else "")
+                      for u in updates[:5])
+    more = f" and {len(updates) - 5} more" if len(updates) > 5 else ""
+    return ("fund", f"{len(updates)} offered by {source}: {names}{more}"[:500])
+
+
+def cpu_check(sys: System) -> tuple[str, str]:
+    """CPU-Lücken (Spectre, Downfall …), wie der Linux-Kernel sie meldet: "Vulnerable" heißt ohne Schutz."""
+    hw = json.loads(sys.inventory_json or "{}").get("hardware")
+    if not hw:
+        return ("na", "this agent version does not report it: update the agent")
+    flaws = hw.get("cpu_flaws") or {}
+    if not flaws:
+        return ("na", "Windows reports CPU flaws only with extra tools" if sys.host_type == "windows"
+                else "the kernel does not report CPU flaws")
+    bad = sorted(k for k, v in flaws.items() if v.lower().startswith("vulnerable"))
+    if bad:
+        return ("fund", (f"{len(bad)} not mitigated: " + "; ".join(f"{k}: {flaws[k]}" for k in bad))[:500])
+    return ("ok", f"{len(flaws)} known flaws mitigated or not affected")
 
 
 def _collector_checks(session, sys, last, stale, stale_detail, image_has_sbom, cve, container) -> dict:
@@ -257,6 +294,9 @@ def calculate_coverage_matrix(session: Session, now: datetime | None = None, sbo
                   "images": images, "versionen": versions}
         if sys.host_type == "windows":
             checks[PROTECTION] = ("fehler", stale_detail) if stale else protection_check(sys)
+        if not collector:
+            for key, check in ((DRIVERS, driver_check), (CPU, cpu_check)):
+                checks[key] = ("fehler", stale_detail) if stale else check(sys)
         if collector:
             checks.update(_collector_checks(session, sys, last, stale, stale_detail, image_has_sbom, cve, container))
         for status, _ in checks.values():

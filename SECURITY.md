@@ -55,7 +55,7 @@ something the attacker does not have at that point.
 - **The Windows agent is one service running as LocalSystem.** Windows Update only answers the search for pending
   updates to that account, so the part that talks to the network and the part with rights are the same process, unlike
   on Linux. To keep that small, it connects only to the pinned master, starts Windows PowerShell with one fixed
-  read-only script (it also sends the list of installed programs to the master), and takes two commands: report now, and update. It does not check passkeys: reboot, uninstall
+  read-only script (it also sends the list of installed programs, hardware facts and the user and source address of the last SSH or Remote Desktop login to the master), and takes two commands: report now, and update. It does not check passkeys: reboot, uninstall
   and queries are rejected, and an update is accepted only if the release is signed with this installation's key and
   newer than the running one. A taken-over master can therefore trigger a genuine update, nothing else.
 - The root part `lablantern-collect` reads the Docker socket; whoever has root on the host has it anyway.

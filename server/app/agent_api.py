@@ -182,6 +182,58 @@ class ProtectionIn(BaseModel):
     detail: str = Field(default="", max_length=500)
 
 
+class GpuIn(BaseModel):
+    name: str = Field(default="", max_length=200)
+    driver: str = Field(default="", max_length=120)
+    driver_version: str = Field(default="", max_length=120)
+    driver_date: str = Field(default="", max_length=20)
+
+
+class DriverUpdateIn(BaseModel):
+    name: str = Field(max_length=400)
+    kind: str = Field(default="", max_length=120)
+    current: str = Field(default="", max_length=120)
+    available: str = Field(default="", max_length=120)
+
+
+class HardwareIn(BaseModel):
+    """Hardware und angebotene Treiber/Firmware (ab 0.22). Großzügige Grenzen: Der Agent kürzt darunter, ein 422
+    würde den ganzen Bericht verwerfen."""
+    vendor: str = Field(default="", max_length=200)
+    model: str = Field(default="", max_length=200)
+    virtual: bool = False
+    bios_vendor: str = Field(default="", max_length=200)
+    bios_version: str = Field(default="", max_length=200)
+    bios_date: str = Field(default="", max_length=20)
+    cpu: str = Field(default="", max_length=200)
+    cpu_threads: int = 0
+    memory_bytes: int = 0
+    gpus: list[GpuIn] = Field(default_factory=list, max_length=20)
+    cpu_flaws: dict[str, str] = Field(default_factory=dict, max_length=80)
+    updates: list[DriverUpdateIn] = Field(default_factory=list, max_length=200)
+    updates_source: str = Field(default="", pattern=r"^(windows-update|fwupd)?$")
+    updates_error: str = Field(default="", max_length=500)
+    error: str = Field(default="", max_length=500)
+
+
+class LoginIn(BaseModel):
+    user: str = Field(default="", max_length=120)
+    origin: str = Field(default="", max_length=120)
+    method: str = Field(default="ssh", pattern=r"^(ssh|rdp)$")
+    auth: str = Field(default="", max_length=60)
+    at: int = 0
+
+
+class StatsIn(BaseModel):
+    """Kennzahlen zum Zeitpunkt des Berichts (ab 0.22): nur zur Anzeige."""
+    boot_time: int = 0
+    load_avg: list[float] = Field(default_factory=list, max_length=3)
+    memory_available: int = 0
+    disk_total: int = 0
+    disk_free: int = 0
+    last_login: LoginIn | None = None
+
+
 class AgentReportIn(BaseModel):
     agent_version: str = Field(default="0.1.0", max_length=32)
     os_name: str = Field(default="", max_length=200)
@@ -199,6 +251,8 @@ class AgentReportIn(BaseModel):
     storage: StorageIn | None = None   # Laufwerke und Pools, nur auf echter Hardware (ab 0.18)
     software: list[SoftwareIn] = Field(default_factory=list, max_length=5000)   # Programme, nur Windows (ab 0.21)
     protection: ProtectionIn | None = None   # Virenschutz und Firewall, nur Windows (ab 0.21)
+    hardware: HardwareIn | None = None   # ab 0.22
+    stats: StatsIn | None = None   # ab 0.22
     collection_errors: dict[str, str] = Field(default_factory=dict)
 
 
@@ -673,6 +727,8 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
                 **({"storage": from_agent(body.storage.model_dump())} if body.storage else {}),
                 **({"software": [a.model_dump() for a in body.software],
                     "protection": body.protection.model_dump() if body.protection else None} if windows else {}),
+                "hardware": body.hardware.model_dump() if body.hardware else None,
+                "stats": body.stats.model_dump() if body.stats else None,
             })
             if "containers" not in errors:
                 learn_baseline(system)

@@ -20,7 +20,7 @@ from .recommend import _inventory, image_action
 
 CHECK_NAMES = {"paket_cve": "Package CVEs", "sicherheitsupdates": "Security updates", "reboot": "Reboot",
                "container": "Containers", "images": "Container images", "versionen": "Versions",
-               "schutz": "Protection"}
+               "schutz": "Protection", "treiber": "Drivers & firmware", "cpu": "CPU flaws"}
 FULL_UPGRADE = {pm: cmds[1] for pm, cmds in UPGRADE.items()}
 KERNEL_PKG = re.compile(r"^linux-(?:image|modules|headers|tools|hwe-[\d.]+-tools|hwe-[\d.]+-headers)[-a-z]*-(\d+\.\d+\.\d+-\d+)")
 MAX_GROUPS = 5
@@ -192,7 +192,8 @@ def next_steps(s, counts: dict, cov: dict, last: ScanRun | None, now: datetime) 
         steps.append(_step("gelb", f"Security updates pending on {r['system_name']}", check.get("detail") or "",
                            command=check.get("command") or FULL_UPGRADE.get(pm, ""),
                            link={"path": "/systeme", "query": {"open": str(r["system_id"])}}, cta="Open host"))
-    for key, cta in (("container", "Open systems"), ("schutz", "Open systems"), ("versionen", "Show versions")):
+    for key, cta in (("container", "Open systems"), ("schutz", "Open systems"), ("treiber", "Open systems"),
+                     ("cpu", "Open systems"), ("versionen", "Show versions")):
         items = [f"{r['system_name']}: {r['checks'][key].get('detail')}" for r in cov["systems"]
                  if (r["checks"].get(key) or {}).get("status") == "fund"]
         if items:

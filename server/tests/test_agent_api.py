@@ -558,3 +558,54 @@ def test_a_report_without_a_usable_package_list_resolves_nothing(admin):
     env.new_client().post("/api/agent/report", headers=bearer, json=report(
         packages=[], collection_errors={"packages": "dpkg-query failed"}))
     assert findings_by_cve(env, sid)["CVE-1"].status == "open"   # unbekannt ist nicht entfernt
+
+
+HW = {"vendor": "Example Corp", "model": "Mini PC 1", "bios_date": "2022-03-15", "cpu": "Example CPU", "cpu_threads": 8,
+      "memory_bytes": 8 << 30, "cpu_flaws": {"meltdown": "Not affected", "spectre_v2": "Mitigation: Enhanced IBRS"},
+      "updates": [], "updates_source": "fwupd"}
+
+
+def test_drivers_and_cpu_flaws_are_host_checks(admin):
+    env, client, h = admin
+    sid, bearer = activate(env, client, h, hostname="host-l", ip="192.0.2.21")
+
+    def checks(name="host-l", auth=bearer, **kw):
+        assert env.new_client().post("/api/agent/report", headers=auth, json=report(**kw)).status_code == 200
+        c = coverage_of(client, name)["checks"]
+        return c["treiber"], c["cpu"]
+
+    # ein Agent vor 0.22 meldet es nicht: nicht geprüft, kein Fehler des Hosts
+    drv, cpu = checks()
+    assert drv["status"] == cpu["status"] == "na" and "update the agent" in drv["detail"]
+    login = {"user": "user", "origin": "192.0.2.10", "method": "ssh", "auth": "publickey", "at": 1764990000}
+    drv, cpu = checks(hardware=HW, stats={"boot_time": 1764950400, "load_avg": [0.1, 0.2, 0.3], "last_login": login})
+    assert drv == {"status": "ok", "detail": "fwupd offers no driver or firmware update"}
+    assert cpu == {"status": "ok", "detail": "2 known flaws mitigated or not affected"}
+    inv = client.get(f"/api/systems/{sid}").json()["inventory"]
+    assert inv["hardware"]["cpu"] == "Example CPU" and inv["stats"]["last_login"] == login
+    firmware = [{"name": "System Firmware", "kind": "Firmware", "current": "1.07", "available": "1.09"}]
+    drv, cpu = checks(hardware={**HW, "updates": firmware,
+                                "cpu_flaws": {**HW["cpu_flaws"], "gather_data_sampling": "Vulnerable: No microcode"}})
+    assert drv == {"status": "fund", "detail": "1 offered by fwupd: System Firmware 1.07 → 1.09"}
+    assert cpu == {"status": "fund", "detail": "1 not mitigated: gather_data_sampling: Vulnerable: No microcode"}
+    # beide Funde stehen bei den nächsten Schritten
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from app.actions import next_steps
+    now = datetime.now(timezone.utc)
+    run = SimpleNamespace(id=1, status="success", canary_status="ok", finished_at=now - timedelta(hours=1))
+    with env.app.state.ctx.session_factory() as s:
+        steps = next_steps(s, {"kritisch": 0, "hoch": 0}, {"systems": client.get("/api/overview").json()["coverage"]}, run, now)
+    titles = {st["title"]: st["detail"] for st in steps}
+    assert "System Firmware" in titles["Drivers & firmware"] and "gather_data_sampling" in titles["CPU flaws"]
+    # ohne fwupd nicht geprüft; eine gescheiterte Abfrage ist ein Fehler, nie ok
+    assert checks(hardware={**HW, "updates_source": ""})[0]["status"] == "na"
+    assert checks(hardware={**HW, "updates_error": "daemon not running"})[0] == {
+        "status": "fehler", "detail": "fwupd could not be queried: daemon not running"}
+    assert env.new_client().post("/api/agent/report", headers=bearer,
+                                 json=report(hardware={**HW, "updates_source": "vendor-site"})).status_code == 422
+    # Windows: Treiber von Windows Update, CPU-Lücken liest der Agent dort nicht
+    _, win = windows_host(env, client, h)
+    drv, cpu = checks("host-w", win, **WIN, hardware={**HW, "updates_source": "windows-update", "cpu_flaws": {}})
+    assert drv == {"status": "ok", "detail": "Windows Update offers no driver or firmware update"}
+    assert cpu["status"] == "na" and "Windows" in cpu["detail"]

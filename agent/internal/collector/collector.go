@@ -109,6 +109,8 @@ type HostReport struct {
 	Storage              *Storage          `json:"storage,omitempty"` // Laufwerke und Pools, nur auf echter Hardware (ab 0.18)
 	Software             []SoftwareInfo    `json:"software,omitempty"`
 	Protection           *Protection       `json:"protection,omitempty"`
+	Hardware             *Hardware         `json:"hardware,omitempty"` // ab 0.22, siehe hardware.go
+	Stats                *Stats            `json:"stats,omitempty"`    // ab 0.22
 	CollectionErrors     map[string]string `json:"collection_errors"`
 }
 
@@ -171,6 +173,8 @@ func Collect(env Env, agentVersion string) *HostReport {
 	collectSecurityUpdates(env, r)
 	collectContainers(env, r)
 	collectStorage(env, r)
+	collectHardware(env, r)
+	collectStats(env, r)
 	return r
 }
 

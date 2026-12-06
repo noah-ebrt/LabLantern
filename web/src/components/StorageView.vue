@@ -1,14 +1,12 @@
 <script setup>
 import { computed } from 'vue'
-import { DISK_TYPE, STATE_TEXT, fmtBytes, groups } from '../storage.js'
+import { DISK_TYPE, STATE_TEXT, diskLabel as label, fmtBytes, groups } from '../storage.js'
 
 // Pools und Laufwerke eines NAS (TrueNAS, Synology, Proxmox) nebeneinander: je Laufwerk ein Symbol in der Farbe
 // seines Zustands, Einzelheiten beim Darüberfahren oder Fokussieren.
 const props = defineProps({ storage: { type: Object, required: true } })
 
 const rows = computed(() => groups(props.storage))
-const label = (d) => [d.name, d.model, fmtBytes(d.size), DISK_TYPE[d.type], d.temp != null ? `${d.temp} °C` : '',
-  STATE_TEXT[d.state] + (d.status && d.state !== 'ok' ? ` (${d.status})` : '')].filter(Boolean).join(' · ')
 const barTone = (p) => (p >= 95 ? 'bad' : p >= 90 ? 'warn' : 'ok')
 </script>
 
