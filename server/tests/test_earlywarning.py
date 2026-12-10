@@ -719,6 +719,7 @@ def test_root_or_code_execution_without_a_rating_is_high(impact, stated, want):
     ("LiteLLM Python package", "python", False), ("Docker Engine (Moby)", "docker engine", True),
     ("OpenSSH", "openssh", True), ("Linux kernel", "linux kernel", True), ("Nextcloud Server", "nextcloud", True),
     ("CPython", "python", True), ("ISC BIND 9", "bind 9", True), ("Moby", "docker engine", True),
+    ("NGINX Open Source (mainline)", "nginx", True), ("NGINX Plus", "nginx", False),
 ])
 def test_advisory_products_must_start_with_the_keyword(ai_product, keyword, want):
     assert ew._matches(ai_product, keyword) is want
@@ -854,6 +855,15 @@ def test_portainer_stacks_get_portainer_steps_not_a_missing_directory():
     [step] = ew.recommend(ai, [{**p, "project_dir": "/home/user/stack-redeploy/plex"}])
     assert step["command"] == "docker compose pull && docker compose up -d" and "/home/user" not in str(step)
     assert ew.recommend({**ai, "products": [], "fix_available": "unknown"}, [p])[0]["command"] == ""
+
+
+def test_step_names_the_fix_of_the_installed_versions_range_not_older_lines():
+    p = {"keyword": "teamviewer", "product": "TeamViewer", "version": "15.57.5", "system": "host-a", "kind": "software"}
+    ai = {"products": [{"product": "TeamViewer", "affected": [{"introduced": "", "fixed": "15.83"}],
+                        "fixed_versions": ["15.83", "15.64.10", "14.7.48868", "13.2.36231", "13.2.154008"]}]}
+    assert [s["text"] for s in ew.recommend(ai, [p])] == ["Update TeamViewer to 15.83"]
+    # eigene Release-Linie geht vor
+    assert ew.recommend(ai, [{**p, "version": "15.64.2"}])[0]["text"] == "Update TeamViewer to 15.64.10"
 
 
 def test_server_software_counts_only_with_the_server_package(ctx, tmp_path):

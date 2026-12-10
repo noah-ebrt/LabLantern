@@ -192,6 +192,8 @@ def watched_software(inv: dict) -> list[dict]:
 ALIASES = {"python": ("cpython",), "docker engine": ("moby", "docker"), "bind 9": ("isc bind", "bind"),
            "apache http server": ("apache httpd", "httpd"), "xz utils": ("xz",), "openzfs": ("zfs",),
            "home assistant operating system": ("home assistant os", "haos")}
+# Eigene Produkte, deren Name mit einem anderen beginnt und die eigene Versionen zählen (NGINX Plus R37 ist nicht nginx 37)
+OTHER_PRODUCTS = ("nginx plus",)
 # Serverdienste zählen nur, wenn das Serverpaket installiert ist: bind9-dnsutils oder libsmbclient allein laufen
 # nicht als Dienst, eine Lücke in named oder smbd betrifft den Host dann nicht
 SERVER_PACKAGES = {"bind9": {"bind9"}, "bind": {"bind"}, "samba": {"samba"}, "apache2": {"apache2"},
@@ -741,6 +743,8 @@ def _matches(ai_product: str, keyword: str) -> bool:
     aber „libtailscale“ nicht tailscale und „Pillow (Python library)“ nicht das python-Image."""
     words = lambda v: re.sub(r"[^a-z0-9]+", " ", v.lower()).strip()  # noqa: E731
     a = words(ai_product)
+    if any(a == o or a.startswith(o + " ") for o in OTHER_PRODUCTS) and words(keyword) not in OTHER_PRODUCTS:
+        return False
     for k in (words(keyword), *ALIASES.get(keyword, ())):
         if k and (a == k or a.startswith(k + " ") or a.replace(" ", "") == k.replace(" ", "")):
             return True
@@ -834,13 +838,15 @@ def recommend(ai: dict, hits: list[dict]) -> list[dict]:
     steps, seen = [], set()
     for p in hits:
         fixed = sorted({v for x in ai["products"] if _matches(x["product"], p["keyword"]) for v in x["fixed_versions"]})
+        ranges = [r for x in ai["products"] if _matches(x["product"], p["keyword"]) for r in x["affected"]]
         mine = vkey(p["version"])
         line = [v for v in fixed if mine and (vkey(v) or ())[:2] == mine[:2]]   # Fix der eigenen Release-Linie
-        fixed = line or fixed
+        # ohne eigene Linie das Ende des Bereichs, in dem die installierte Version liegt, nie Fixes älterer Linien
+        own = sorted({r["fixed"] for r in ranges if r.get("fixed") and in_range(p["version"], r)})
+        fixed = line or own or fixed
         fix = "yes" if fixed else ai.get("fix_available", "unknown")
         # Distributionen liefern den Fix unter ihrer eigenen Versionsnummer: dort keine Upstream-Version nennen
-        addon = _packaging_version(p, [r for x in ai["products"] if _matches(x["product"], p["keyword"])
-                                       for r in x["affected"]])
+        addon = _packaging_version(p, ranges)
         to = f" to {', '.join(fixed[:3])}" if fixed and not p.get("backport") and not addon else ""
         cmds = UPGRADE.get(p.get("pm") or "")
         kind, command = p.get("kind"), ""
