@@ -85,12 +85,12 @@ def exposed_names(system: System) -> set[str]:
 
 def exposed_targets(system: System, extra: set[str] = frozenset()) -> set[str]:
     """Fund-Ziele (`image:<Referenz>`) der internet-erreichbaren Container; `extra` = Namen aus dem NPM-Connector."""
+    from .util import format_image_ref
+
     names = exposed_names(system) | set(extra)
     out = {"host"} if HOST in names else set()
     for c in containers_of(system):
         if c.get("name") in names:
-            ref = c.get("image", "")
-            if ref.startswith("sha256:") or not ref:
-                ref = f"{c.get('name') or 'container'} ({c.get('image_id', '')[7:19]})"
-            out.add(f"image:{ref[:200]}"[:300])
+            ref = format_image_ref(c.get("image", ""), c.get("image_id", ""), c.get("name") or "")
+            out.add(f"image:{ref}"[:300])
     return out

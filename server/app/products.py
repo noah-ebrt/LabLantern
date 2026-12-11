@@ -45,10 +45,9 @@ def _image_rows(system: System) -> list[dict]:
 
 
 def _target(row: dict) -> str:
-    ref = row["ref"]
-    if ref.startswith("sha256:") or not ref:
-        ref = f"{row['containers'][0] or 'container'} ({row['image_id'][7:19]})"
-    return f"image:{ref[:200]}"[:300]
+    from .util import format_image_ref
+    ref = format_image_ref(row["ref"], row["image_id"], row["containers"][0] if row.get("containers") else "")
+    return f"image:{ref}"[:300]
 
 
 def _eol_finding(db, product: str, version: str, target: str, component: str) -> dict | None:

@@ -17,6 +17,7 @@ const npm = ref(null)
 const fritz = ref(null)
 const cf = ref(null)
 const traefik = ref(null)
+const routers = ref(null)
 const cform = reactive({ account_id: '', token: '' })
 const fform = reactive({ url: '', user: '', password: '' })
 const systems = ref([])
@@ -25,28 +26,32 @@ const message = ref(null)
 const busy = ref(false)
 
 async function load() {
-  const [n, s, f, c] = await Promise.all([api.get('/api/settings/npm'), api.get('/api/systems'),
-    api.get('/api/settings/fritzbox'), api.get('/api/settings/cftunnel')])
-  cf.value = c
-  traefik.value = (await api.get('/api/settings/traefik').catch(() => null))?.state || null
-  if (c.config && !cform.account_id) cform.account_id = c.config.account_id
-  npm.value = n
-  fritz.value = f
-  if (f.config && !fform.url) Object.assign(fform, { url: f.config.url, user: f.config.user })
-  systems.value = s.filter((x) => x.status === 'active')
-  if (n.config && !form.url) Object.assign(form, { url: n.config.url, email: n.config.email, system_id: n.config.system_id })
+  try {
+    const [n, s, f, c, t] = await Promise.all([
+      api.get('/api/settings/npm'),
+      api.get('/api/systems'),
+      api.get('/api/settings/fritzbox'),
+      api.get('/api/settings/cftunnel'),
+      api.get('/api/settings/traefik').catch(() => null),
+    ])
+    cf.value = c
+    traefik.value = t?.state || null
+    if (c.config && !cform.account_id) cform.account_id = c.config.account_id
+    npm.value = n
+    fritz.value = f
+    if (f.config && !fform.url) Object.assign(fform, { url: f.config.url, user: f.config.user })
+    systems.value = s.filter((x) => x.status === 'active')
+    if (n.config && !form.url) Object.assign(form, { url: n.config.url, email: n.config.email, system_id: n.config.system_id })
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 
-async function saveNpm() {
+async function runAction(fn) {
   busy.value = true
   message.value = null
   try {
-    await api.put('/api/settings/npm', { url: form.url, email: form.email, password: form.password || null, system_id: form.system_id })
-    form.password = ''
-    const r = await api.post('/api/settings/npm/test')
-    message.value = r.ok
-      ? { kind: 'ok', text: `Connected: ${r.hosts} proxy hosts, ${Object.values(r.exposed).flat().length} containers marked internet-exposed.` }
-      : { kind: 'error', text: `Saved, but NPM could not be read: ${r.error}` }
+    await fn()
     await load()
   } catch (e) {
     message.value = { kind: 'error', text: e.message }
@@ -54,6 +59,15 @@ async function saveNpm() {
     busy.value = false
   }
 }
+
+const saveNpm = () => runAction(async () => {
+  await api.put('/api/settings/npm', { url: form.url, email: form.email, password: form.password || null, system_id: form.system_id })
+  form.password = ''
+  const r = await api.post('/api/settings/npm/test')
+  message.value = r.ok
+    ? { kind: 'ok', text: `Connected: ${r.hosts} proxy hosts, ${Object.values(r.exposed).flat().length} containers marked internet-exposed.` }
+    : { kind: 'error', text: `Saved, but NPM could not be read: ${r.error}` }
+})
 
 const marked = computed(() => Object.entries(npm.value?.overrides?.hosts || {}))
 
@@ -63,127 +77,78 @@ async function setMark(names, mark) {
     if (mark) hosts[n.toLowerCase()] = mark
     else delete hosts[n.toLowerCase()]
   }
-  busy.value = true
-  try {
+  await runAction(async () => {
     await api.put('/api/settings/exposure-overrides', { hosts, entrypoints: npm.value?.overrides?.entrypoints || {} })
-  } catch (e) {
-    message.value = { kind: 'error', text: e.message }
-    busy.value = false
-    return
-  }
-  busy.value = false
-  await testNpm()   // gilt erst nach dem nächsten Abgleich: gleich neu lesen
+    if (npm.value?.config) {
+      const r = await api.post('/api/settings/npm/test')
+      message.value = r.ok ? { kind: 'ok', text: `Connected: ${r.hosts} proxy hosts, ${(r.certificates || []).length} certificates in use.` }
+        : { kind: 'error', text: `NPM could not be read: ${r.error}` }
+    } else {
+      message.value = { kind: 'ok', text: 'Saved; applies with the next scan or version check.' }
+    }
+  })
 }
 
 async function setEntrypoint(name, mark) {
   const entrypoints = { ...(npm.value?.overrides?.entrypoints || {}) }
   if (mark) entrypoints[name] = mark
   else delete entrypoints[name]
-  busy.value = true
-  try {
+  await runAction(async () => {
     await api.put('/api/settings/exposure-overrides', { hosts: npm.value?.overrides?.hosts || {}, entrypoints })
     message.value = { kind: 'ok', text: `Entrypoint ${name} saved; applies with the next scan or version check.` }
-    await load()
-  } catch (e) {
-    message.value = { kind: 'error', text: e.message }
-  } finally {
-    busy.value = false
-  }
+  })
 }
 
-async function testNpm() {
-  busy.value = true
-  message.value = null
-  try {
-    const r = await api.post('/api/settings/npm/test')
-    message.value = r.ok ? { kind: 'ok', text: `Connected: ${r.hosts} proxy hosts, ${(r.certificates || []).length} certificates in use.` }
-      : { kind: 'error', text: `NPM could not be read: ${r.error}` }
-    await load()
-  } catch (e) {
-    message.value = { kind: 'error', text: e.message }
-  } finally {
-    busy.value = false
-  }
-}
+const testNpm = () => runAction(async () => {
+  const r = await api.post('/api/settings/npm/test')
+  message.value = r.ok ? { kind: 'ok', text: `Connected: ${r.hosts} proxy hosts, ${(r.certificates || []).length} certificates in use.` }
+    : { kind: 'error', text: `NPM could not be read: ${r.error}` }
+})
 
 const fritzText = (r) => `${r.forwards} port forwards, ${Object.values(r.exposed).flat().length} containers or hosts internet-exposed`
 
-async function saveFritz() {
-  busy.value = true
-  message.value = null
-  try {
-    await api.put('/api/settings/fritzbox', { url: fform.url, user: fform.user, password: fform.password || null })
-    fform.password = ''
-    const r = await api.post('/api/settings/fritzbox/test')
-    message.value = r.ok ? { kind: 'ok', text: `Connected: ${fritzText(r)}.` }
-      : { kind: 'error', text: `Saved, but the FRITZ!Box could not be read: ${r.error}` }
-    await load()
-  } catch (e) {
-    message.value = { kind: 'error', text: e.message }
-  } finally {
-    busy.value = false
-  }
-}
+const saveFritz = () => runAction(async () => {
+  await api.put('/api/settings/fritzbox', { url: fform.url, user: fform.user, password: fform.password || null })
+  fform.password = ''
+  const r = await api.post('/api/settings/fritzbox/test')
+  message.value = r.ok ? { kind: 'ok', text: `Connected: ${fritzText(r)}.` }
+    : { kind: 'error', text: `Saved, but the FRITZ!Box could not be read: ${r.error}` }
+})
 
-async function testFritz() {
-  busy.value = true
-  message.value = null
-  try {
-    const r = await api.post('/api/settings/fritzbox/test')
-    message.value = r.ok ? { kind: 'ok', text: `Connected: ${fritzText(r)}.` } : { kind: 'error', text: `FRITZ!Box could not be read: ${r.error}` }
-    await load()
-  } catch (e) {
-    message.value = { kind: 'error', text: e.message }
-  } finally {
-    busy.value = false
-  }
-}
+const testFritz = () => runAction(async () => {
+  const r = await api.post('/api/settings/fritzbox/test')
+  message.value = r.ok ? { kind: 'ok', text: `Connected: ${fritzText(r)}.` } : { kind: 'error', text: `FRITZ!Box could not be read: ${r.error}` }
+})
 
-async function removeFritz() {
+function removeFritz() {
   if (!confirm('Remove the FRITZ!Box connection? Containers marked by hand stay marked.')) return
-  await api.del('/api/settings/fritzbox')
-  Object.assign(fform, { url: '', user: '', password: '' })
-  await load()
+  return runAction(async () => {
+    await api.del('/api/settings/fritzbox')
+    Object.assign(fform, { url: '', user: '', password: '' })
+  })
 }
 
 const cfText = (r) => `${r.tunnels} tunnels, ${Object.values(r.exposed).flat().length} containers or hosts internet-exposed`
 
-async function saveCf() {
-  busy.value = true
-  message.value = null
-  try {
-    await api.put('/api/settings/cftunnel', { account_id: cform.account_id, token: cform.token || null })
-    cform.token = ''
-    const r = await api.post('/api/settings/cftunnel/test')
-    message.value = r.ok ? { kind: 'ok', text: `Connected: ${cfText(r)}.` }
-      : { kind: 'error', text: `Saved, but Cloudflare could not be read: ${r.error}` }
-    await load()
-  } catch (e) {
-    message.value = { kind: 'error', text: e.message }
-  } finally {
-    busy.value = false
-  }
-}
+const saveCf = () => runAction(async () => {
+  await api.put('/api/settings/cftunnel', { account_id: cform.account_id, token: cform.token || null })
+  cform.token = ''
+  const r = await api.post('/api/settings/cftunnel/test')
+  message.value = r.ok ? { kind: 'ok', text: `Connected: ${cfText(r)}.` }
+    : { kind: 'error', text: `Saved, but Cloudflare could not be read: ${r.error}` }
+})
 
-async function testCf() {
-  busy.value = true
-  message.value = null
-  try {
-    const r = await api.post('/api/settings/cftunnel/test')
-    message.value = r.ok ? { kind: 'ok', text: `Connected: ${cfText(r)}.` } : { kind: 'error', text: `Cloudflare could not be read: ${r.error}` }
-    await load()
-  } catch (e) {
-    message.value = { kind: 'error', text: e.message }
-  } finally {
-    busy.value = false
-  }
-}
+const testCf = () => runAction(async () => {
+  const r = await api.post('/api/settings/cftunnel/test')
+  message.value = r.ok ? { kind: 'ok', text: `Connected: ${cfText(r)}.` } : { kind: 'error', text: `Cloudflare could not be read: ${r.error}` }
+})
 
-async function removeCf() {
+function removeCf() {
   if (!confirm('Remove the Cloudflare Tunnel connection? Containers marked by hand stay marked.')) return
-  await api.del('/api/settings/cftunnel')
-  Object.assign(cform, { account_id: '', token: '' })
-  await load()
+  return runAction(async () => {
+    await api.del('/api/settings/cftunnel')
+    Object.assign(cform, { account_id: '', token: '' })
+  })
 }
 
 const exposedCount = computed(() => Object.values(npm.value?.state?.exposed || {}).flat().length)
@@ -192,26 +157,34 @@ const exposedCount = computed(() => Object.values(npm.value?.state?.exposed || {
 const sourceState = (cfg, st) => (!cfg ? { tone: 'neutral', text: 'Not connected' } : !st?.configured ? { tone: 'neutral', text: 'Not read yet' }
   : st.ok ? { tone: 'ok', text: 'Connected' } : { tone: 'danger', text: 'Failing' })
 const lastRead = (st, text) => (!st?.configured ? 'Not read yet'
-  : st.ok ? `Last read ${timeAgo(new Date(st.at * 1000).toISOString())}: ${text()}` : `Last read failed: ${st.error}`)
+  : st.ok ? `Last read ${timeAgo(st.at)}: ${text()}` : `Last read failed: ${st.error}`)
 
 const status = computed(() => {
-  const states = [[npm.value?.config, npm.value?.state], [fritz.value?.config, fritz.value?.state], [cf.value?.config, cf.value?.state]]
-    .map(([c, s]) => sourceState(c, s))
-  const failing = states.filter((s) => s.tone === 'danger').length
+  const rData = routers.value?.data || {}
+  const entries = [
+    ['set-npm', npm.value?.config, npm.value?.state],
+    ['set-fritz', fritz.value?.config, fritz.value?.state],
+    ['set-opnsense', rData.opnsense?.config, rData.opnsense?.state],
+    ['set-unifi', rData.unifi?.config, rData.unifi?.state],
+    ['set-cf', cf.value?.config, cf.value?.state],
+  ]
+  const states = entries.map(([target, c, s]) => ({ target, ...sourceState(c, s) }))
+  const failing = states.filter((s) => s.tone === 'danger')
   const connected = states.filter((s) => s.text !== 'Not connected').length
-  if (failing) return { tone: 'danger', text: `${failing} failing`, target: ['set-npm', 'set-fritz', 'set-cf'][states.findIndex((s) => s.tone === 'danger')] }
+  if (failing.length) return { tone: 'danger', text: `${failing.length} failing`, target: failing[0].target }
   if (!connected) return { tone: 'neutral', text: traefik.value?.configured ? 'Traefik only' : 'Not connected' }
-  return { tone: 'ok', text: `${connected} of 3 connected${traefik.value?.configured ? ' · Traefik' : ''}` }
+  return { tone: 'ok', text: `${connected} of ${entries.length} connected${traefik.value?.configured ? ' · Traefik' : ''}` }
 })
 
 const certs = computed(() => npm.value?.state?.certificates || [])
 const nextExpiry = computed(() => Math.min(...certs.value.map((c) => c.days_left ?? -1)))
 
-async function removeNpm() {
+function removeNpm() {
   if (!confirm('Remove the NPM connection? Containers marked by hand stay marked.')) return
-  await api.del('/api/settings/npm')
-  Object.assign(form, { url: '', email: '', password: '', system_id: null })
-  await load()
+  return runAction(async () => {
+    await api.del('/api/settings/npm')
+    Object.assign(form, { url: '', email: '', password: '', system_id: null })
+  })
 }
 
 const certTone = (d) => (d == null || d < 7 ? 'danger' : d < 20 ? 'warning' : 'ok')
@@ -310,7 +283,7 @@ useLive(['settings', 'findings'], load, 3000)
         </SettingsFold>
       </SettingsEntry>
 
-      <RouterForwardsSettings />
+      <RouterForwardsSettings ref="routers" @changed="load" />
 
       <SettingsEntry id="set-cf" icon="link" title="Cloudflare Tunnel"
                      :meta="cf?.config ? [`Account ${cf.config.account_id}`, lastRead(cf.state, () => cfText(cf.state))]

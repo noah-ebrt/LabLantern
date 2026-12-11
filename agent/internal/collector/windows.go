@@ -136,44 +136,11 @@ var winSecurityCategories = map[string]bool{
 	"e6cf1350-c01b-414d-a61f-263d14d133b4": true, // Critical Updates
 }
 
-// strList nimmt, was ConvertTo-Json aus einer Liste macht: ein Array, einen einzelnen Wert oder null.
-type strList []string
-
-func (l *strList) UnmarshalJSON(data []byte) error {
-	var many []string
-	if json.Unmarshal(data, &many) == nil {
-		*l = many
-		return nil
-	}
-	var one string
-	if json.Unmarshal(data, &one) == nil && one != "" {
-		*l = []string{one}
-	}
-	return nil
-}
-
 type winUpdate struct {
-	Title      string  `json:"title"`
-	Severity   string  `json:"severity"`
-	KB         strList `json:"kb"`
-	Categories strList `json:"categories"`
-}
-
-// winUpdates: wie strList, für die Liste der Updates (ein einzelnes Update kommt als Objekt).
-type winUpdates []winUpdate
-
-func (l *winUpdates) UnmarshalJSON(data []byte) error {
-	var many []winUpdate
-	if json.Unmarshal(data, &many) == nil {
-		*l = many
-		return nil
-	}
-	var one winUpdate
-	if err := json.Unmarshal(data, &one); err != nil {
-		return err
-	}
-	*l = []winUpdate{one}
-	return nil
+	Title      string          `json:"title"`
+	Severity   string          `json:"severity"`
+	KB         winList[string] `json:"kb"`
+	Categories winList[string] `json:"categories"`
 }
 
 type winInventory struct {
@@ -186,7 +153,7 @@ type winInventory struct {
 		Edition          string `json:"edition"`
 		InstallationType string `json:"installation_type"`
 	} `json:"os"`
-	Updates  winUpdates `json:"updates"`
+	Updates  winList[winUpdate] `json:"updates"`
 	Reboot   bool       `json:"reboot"`
 	Defender *struct {
 		Realtime     bool   `json:"realtime"`
@@ -466,20 +433,31 @@ func parseWindows(out []byte, r *HostReport) {
 		r.CollectionErrors["security_updates"] = clip("Windows Update could not be queried: "+msg, 300)
 		r.SecurityUpdatesKnown = false
 	} else {
+		count := 0
 		for _, u := range inv.Updates {
 			if !u.security() {
 				continue // Treiber, Vorschau- und Funktionsupdates zählen nicht als Sicherheitsupdate
 			}
+			count++
+			if len(r.SecurityUpdates) >= maxUpdates {
+				continue
+			}
 			title := u.Title
 			if title == "" {
-				title = strings.Join(u.KB, " ")
+				var kbs []string
+				for _, kb := range u.KB {
+					if kb != "" {
+						kbs = append(kbs, kb)
+					}
+				}
+				title = strings.Join(kbs, " ")
 			}
 			if title == "" {
 				title = "unnamed update"
 			}
 			r.SecurityUpdates = append(r.SecurityUpdates, UpdateInfo{Name: clip(title, 200)})
 		}
-		r.SecurityUpdatesCount = len(r.SecurityUpdates)
+		r.SecurityUpdatesCount = count
 	}
 	// Schlägt nur die Abfrage des Neustarts fehl, bleibt er "nein": dafür gibt es keinen eigenen Fehlerkanal.
 	r.RebootRequired = inv.Reboot

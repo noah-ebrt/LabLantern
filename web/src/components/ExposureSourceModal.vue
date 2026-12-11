@@ -8,7 +8,7 @@ import Modal from './Modal.vue'
 const props = defineProps({ source: { type: Object, required: true } })
 const emit = defineEmits(['close'])
 
-const ANCHORS = { npm: 'set-npm', fritzbox: 'set-fritz', cftunnel: 'set-cf', traefik: 'set-traefik' }
+const ANCHORS = { npm: 'set-npm', fritzbox: 'set-fritz', opnsense: 'set-opnsense', unifi: 'set-unifi', cftunnel: 'set-cf', traefik: 'set-traefik' }
 const detail = ref(null)
 const address = (url) => url.replace(/^https?:\/\//, '').replace(/\/$/, '')
 const error = ref('')

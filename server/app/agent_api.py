@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, field_validator
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import and_, or_, select, update
 
 from . import auth
@@ -23,8 +24,9 @@ from .models import AgentCommand, EnrollmentToken, Finding, ImageSbom, ScanRun, 
 from .sbom import build_cyclonedx
 from .storage import from_agent
 from .scanrun import (ACTIVE, IMAGE_ID, advance_collecting_runs, agent_should_report, image_sbom_path, remove_system_files,
-                      system_images)
+                      sbom_path, system_images)
 from .trust import ca_fingerprint
+from .util import atomic_write_text, extract_bearer, version_tuple as _version
 
 ARCHES = ("amd64", "arm64")
 # Ausgelieferte Dateien: Pakete (.deb/.rpm) für Installation und Update, rohe Binaries nur zum Herunterladen.
@@ -377,10 +379,6 @@ class ImageSbomIn(BaseModel):
     error: str = Field(default="", max_length=500)
 
 
-def _version(v: str) -> tuple:
-    return tuple(int(p) if p.isdigit() else 0 for p in (v or "0").split("."))
-
-
 def _package_part(base: str, sums: dict[str, str | None]) -> str | None:
     """Lädt das passende Paket, prüft die Prüfsumme und installiert es. Das Paket legt den Benutzer
     LabLantern und die systemd-Units an und räumt eine alte Handinstallation (bis 0.5.x) weg."""
@@ -399,10 +397,6 @@ def _package_part(base: str, sums: dict[str, str | None]) -> str | None:
         "else sudo rpm -U --replacepkgs \"$T/lablantern-agent.rpm\"; fi && "
         "rm -rf \"$T\""
     )
-
-
-def _sbom_path(ctx: Context, system_id: int):
-    return ctx.settings.data_dir / "sboms" / f"{system_id}.json"
 
 
 def sbom_room(path, size: int, running: set[str]) -> bool:
@@ -426,9 +420,10 @@ def sbom_room(path, size: int, running: set[str]) -> bool:
 
 
 def agent_system(s, authorization: str | None) -> System:
-    if not authorization or not authorization.startswith("Bearer "):
+    raw = extract_bearer(authorization)
+    if not raw:
         raise HTTPException(401, "Authorization header with bearer token required")
-    token_hash = auth.sha256_hex(authorization.removeprefix("Bearer ").strip())
+    token_hash = auth.sha256_hex(raw)
     system = s.scalar(select(System).where(System.agent_token_hash == token_hash))
     if not system or system.host_type == "collector":   # Collector-Token gelten nur für /api/collector/v1
         raise HTTPException(401, "Invalid agent token")
@@ -447,7 +442,7 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
     # --- Verwaltung (Admin) ---
 
     @router.post("/systems/enrollment-token")
-    def create_enrollment_token(request: Request, _found=Depends(guards.require_admin)):
+    def create_enrollment_token(request: Request, found=Depends(guards.require_admin)):
         fp = ca_fingerprint(ctx.settings)
         if fp is None:
             raise HTTPException(503, "Root certificate of the TLS layer unreadable: without its fingerprint "
@@ -456,28 +451,32 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
         expires_at = ctx.clock() + 3600.0
         with ctx.session_factory() as s:
             s.add(EnrollmentToken(token_hash=auth.sha256_hex(raw_token), expires_at=expires_at))
+            ctx.audit(s, found[0].username, "agent.enrollment_token_created")
             s.commit()
         base = _agent_endpoint(ctx, request.headers.get("host", ""))
         version = ctx.settings_agent_version()
         pin = _trust_pin(ctx, version)
-        part = _package_part(base, agent_packages(ctx))
+        pkgs = agent_packages(ctx)
+        part = _package_part(base, pkgs)
         return {
             "token": raw_token,
             "expires_at": expires_at,
             "server_url": base,
             "ca_fingerprint": fp,
             "enroll_cmd": f"lablantern-agent enroll --server {base} --token {raw_token} --ca-fingerprint {fp}{pin}",
-            "install_cmd": _install_cmd(base, raw_token, fp, agent_packages(ctx), pin),
+            "install_cmd": _install_cmd(base, raw_token, fp, pkgs, pin),
             # ohne Token, mit Pairing-Code; der Fingerabdruck im Befehl macht einen falschen Master sofort sichtbar
             "setup_cmd": (f"{part} && sudo lablantern-agent setup --master {base} --ca-fingerprint {fp}{pin}"
                           if part and _version(version) >= SECURE_SETUP_VERSION else None),
             "windows": windows_commands(base, raw_token, fp, agent_packages(ctx, WINDOWS_FILES)),
         }
 
-    def system_dict(r: System, detail: bool = False, actions: dict[int, str] | None = None) -> dict[str, Any]:
+    def system_dict(r: System, detail: bool = False, actions: dict[int, str] | None = None,
+                    newest_version: str | None = None) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         seen = r.last_seen
         age = round((now - seen).total_seconds() / 3600, 1) if seen else None
+        newest = ctx.settings_agent_version() if newest_version is None else newest_version
         out = {
             "id": r.id, "name": r.name, "host_type": r.host_type, "ip": r.ip, "status": r.status,
             "state": system_state(ctx, r),
@@ -491,7 +490,7 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
             "collection_errors": json.loads(r.collection_errors or "{}"),
             "sbom_updated_at": r.sbom_updated_at.isoformat() if r.sbom_updated_at else None,
             # Connectors (Home Assistant, TrueNAS) haben keinen Agenten
-            "agent_outdated": has_agent(r) and _version(r.agent_version) < _version(ctx.settings_agent_version()),
+            "agent_outdated": has_agent(r) and _version(r.agent_version) < _version(newest),
             # hält gerade eine Long-Poll-Verbindung (ab 0.7): Befehle kommen in Sekunden an
             "online": is_connected(ctx, r),
             # vor 0.3.0: kein CA-Pinning und kein systemd-Dienst, ein Binary-Update reicht nicht
@@ -525,17 +524,20 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
 
     @router.get("/systems")
     def list_systems(_found=Depends(guards.require_session)):
+        newest = ctx.settings_agent_version()
         with ctx.session_factory() as s:
             actions = pending_actions(ctx, s)
-            return [system_dict(r, actions=actions) for r in s.scalars(select(System).order_by(System.name))]
+            return [system_dict(r, actions=actions, newest_version=newest)
+                    for r in s.scalars(select(System).order_by(System.name))]
 
     @router.get("/systems/{system_id}")
     def get_system(system_id: int, _found=Depends(guards.require_session)):
+        newest = ctx.settings_agent_version()
         with ctx.session_factory() as s:
             system = s.get(System, system_id)
             if not system:
                 raise HTTPException(404, "System not found")
-            out = system_dict(system, detail=True, actions=pending_actions(ctx, s))
+            out = system_dict(system, detail=True, actions=pending_actions(ctx, s), newest_version=newest)
             out["exposed_auto"] = connector_exposed(s).get(system_id, {})   # NPM/Router: {Name: [Quellen]}
             from .exposure import exposure_via
             out["exposed_via"] = exposure_via(s).get(system_id, {})   # {Name: ["via NPM: app.example.com", …]}
@@ -549,6 +551,8 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
             if status == "deleted":
                 s.delete(system)
             else:
+                if system.status == "connector":
+                    raise HTTPException(409, "Connectors are managed under appliances, not approved or revoked")
                 if status == "active" and system.status != "active":
                     system.awaiting_report_since = ctx.clock()   # bis zum ersten Report: „Initialisierung“
                 system.status = status
@@ -641,6 +645,8 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
                                 agent_token_hash=auth.sha256_hex(agent_token), agent_version=body.agent_version)
                 s.add(system)
             else:  # erneute Anmeldung: neues Token, alte Freigabe erlischt
+                if system.status == "connector" or system.host_type == "collector":
+                    raise HTTPException(409, f"A {system.host_type} system named {body.hostname!r} already exists")
                 system.ip, system.status = ip, "pending"
                 system.agent_token_hash = auth.sha256_hex(agent_token)
                 system.agent_version = body.agent_version
@@ -674,10 +680,7 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
             elif not sbom_room(path, len(data), running):
                 row.error = f"image SBOMs of this host exceed {MAX_HOST_SBOM_BYTES >> 30} GB"
             else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(".tmp")
-                tmp.write_text(data, encoding="utf-8")
-                os.replace(tmp, path)
+                atomic_write_text(path, data)
                 row.error = ""
             row.created_at = datetime.now(timezone.utc)
             s.merge(row)
@@ -685,13 +688,13 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
         advance_collecting_runs(ctx)
         return {"ok": True}
 
-    @router.post("/agent/report")
-    def agent_report(body: AgentReportIn, request: Request, authorization: str | None = Header(None)):
-        # Erst das Token, dann die teure Umwandlung: Ohne gültiges Token soll niemand CPU-Zeit verbrauchen können.
+    def _authorize_report(authorization: str | None) -> tuple[int, bool]:
         with ctx.session_factory() as s:
-            windows = agent_system(s, authorization).host_type == WINDOWS
+            system = agent_system(s, authorization)
+            return system.id, system.host_type == WINDOWS
 
-        errors ={k: v.strip()[:300] for k, v in body.collection_errors.items() if k in ERROR_KEYS and v.strip()}
+    def _store_report(system_id: int, windows: bool, body: AgentReportIn, ip: str) -> list[str]:
+        errors = {k: v.strip()[:300] for k, v in body.collection_errors.items() if k in ERROR_KEYS and v.strip()}
         if not body.security_updates_known:
             errors.setdefault("security_updates", "security updates could not be determined")
         if "packages" not in errors:
@@ -709,10 +712,12 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
 
         now = datetime.now(timezone.utc)
         with ctx.session_factory() as s:
-            system = agent_system(s, authorization)
+            system = s.get(System, system_id)
+            if system is None or system.status != "active":
+                raise HTTPException(403, "Agent access for this system was revoked")
             system.last_seen = now
             system.awaiting_report_since = None   # erster Report nach der Freigabe ist da
-            system.ip = client_ip(request)   # folgt DHCP-Wechseln; Caddy reicht die echte Adresse durch
+            system.ip = ip   # folgt DHCP-Wechseln; Caddy reicht die echte Adresse durch
             system.agent_version = body.agent_version or system.agent_version
             system.security_updates_count = body.security_updates_count
             system.reboot_required = body.reboot_required
@@ -732,28 +737,47 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
             })
             if "containers" not in errors:
                 learn_baseline(system)
-            path = _sbom_path(ctx, system.id)
+            path = sbom_path(ctx, system.id)
             if sbom is None:
                 path.unlink(missing_ok=True)  # nie Veraltetes als aktuell weiterscannen
                 system.sbom_updated_at = None
             else:
                 sbom["metadata"]["component"]["name"] = system.name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(sbom), encoding="utf-8")
-                os.replace(tmp, path)
+                atomic_write_text(path, json.dumps(sbom))
                 system.sbom_updated_at = now
             s.commit()
             recheck_after_report(ctx, s)   # ein Update gilt gleich als behoben, nicht erst im nächsten Durchgang
             if sbom is not None:
                 resolve_removed_packages(s, system.id, sbom, now)
             ids = [i["id"] for i in system_images(system)]
-            system_id = system.id
             ok_ids = {r.image_id for r in s.scalars(select(ImageSbom).where(
                 ImageSbom.system_id == system_id, ImageSbom.image_id.in_(ids), ImageSbom.error == ""))}
         # Nur Images ohne vorhandene SBOM (oder mit Fehler beim letzten Versuch) anfordern.
         needed = [i for i in ids if i not in ok_ids or not image_sbom_path(ctx, system_id, i).is_file()]
         advance_collecting_runs(ctx)
+        return needed
+
+    @router.post("/agent/report")
+    async def agent_report(request: Request, authorization: str | None = Header(None)):
+        # Erst das Token, dann den Body lesen und prüfen: Ohne gültiges Token wird kein Byte geparst.
+        system_id, windows = await run_in_threadpool(_authorize_report, authorization)
+        max_bytes = ctx.settings.max_agent_body
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > max_bytes:
+            raise HTTPException(413, "Request too large")
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw += chunk
+            if len(raw) > max_bytes:
+                raise HTTPException(413, "Request too large")
+        try:
+            body = AgentReportIn.model_validate_json(bytes(raw))
+        except ValidationError as e:
+            return JSONResponse(
+                {"detail": [{"loc": ["body", *err["loc"]], "msg": err["msg"], "type": err["type"]} for err in e.errors()]},
+                status_code=422,
+            )
+        needed = await run_in_threadpool(_store_report, system_id, windows, body, client_ip(request))
         return {"ok": True, "needed_sboms": needed}
 
     return router

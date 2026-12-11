@@ -1,5 +1,7 @@
 <script setup>
-import { label, fmtNum as fmt } from '../labels.js'
+import { label, fmtNum as fmt, nvdUrl } from '../labels.js'
+import { isoDay } from '../time.js'
+import { useClipboard } from '../composables/useClipboard.js'
 import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
@@ -24,7 +26,7 @@ const filterSeverity = ref(route.query.severity || '')
 const filterStatus = ref(route.query.status || 'open')
 const filterSource = ref(route.query.source || '')
 const onlyKev = ref(route.query.kev === 'true')
-const onlyExposed = ref(false)
+const onlyExposed = ref(route.query.exposed === 'true')
 const onlyFix = ref(route.query.has_fix === 'true')
 // Fix jetzt einspielbar: Host-Paketupdate oder neueres Image (Übersicht „Fixable now“)
 const onlyFixable = ref(route.query.fixable === 'true')
@@ -51,20 +53,14 @@ const SOURCES = [['', 'All sources'], ['scanner', 'Scanners (Grype/OSV)'], ['osv
   ['products', 'Versions & EOL'], ['appliances', 'Devices via API'], ['npm', 'TLS certificates'], ['ai', 'AI early warning']]
 const SOURCE_LABELS = { grype: 'Grype', osv: 'OSV only', both: 'Grype + OSV', registry: 'Registry', eol: 'endoflife.date', npm: 'NPM certificate', ai: 'AI', truenas: 'TrueNAS', homeassistant: 'Home Assistant', proxmox: 'Proxmox VE', synology: 'Synology DSM', opnsense: 'OPNsense' }
 // Eigene Funde haben keine NVD-Seite: Registry/EOL/Frühwarnung verlinken nicht auf NVD
-const nvdLink = (f) => (f.cve_id.startsWith('CVE-') ? `https://nvd.nist.gov/vuln/detail/${f.cve_id}` : null)
+const nvdLink = (f) => (f.cve_id.startsWith('CVE-') ? nvdUrl(f.cve_id) : null)
 const query = ref(route.query.q || '')
 const hostParams = ref(currentParams())
 
 // Empfohlene Maßnahme je Fund (vom Server, feste Regeln): aufklappbar unter der Zeile
 const openAction = ref(null)
-const copied = ref(null)
-async function copyCommand(f) {
-  try {
-    await navigator.clipboard.writeText(f.action.command)
-    copied.value = f.id
-    setTimeout(() => { if (copied.value === f.id) copied.value = null }, 1600)
-  } catch { /* ohne Clipboard-Rechte bleibt der Befehl markierbar */ }
-}
+const { copied, copy: copyClip } = useClipboard(1600)
+const copyCommand = (f) => copyClip(f.action.command, f.id)
 
 // Snooze: zurückstellen bis zu einem Datum (max. 180 Tage), mit Grund; endet von selbst bei KEV, höherer Einstufung, Fix
 const showSnoozeModal = ref(false)
@@ -74,9 +70,14 @@ const snoozeScope = ref('occurrence')
 const snoozeUntil = ref('')
 const snoozeError = ref('')
 const snoozeSaving = ref(false)
-const isoDay = (days) => new Date(Date.now() + days * 86400000).toISOString().slice(0, 10)
+let loadSeq = 0
+
+async function loadCounts() {
+  try { counts.value = (await api.get('/api/overview')).findings } catch { /* Zähler sind optional */ }
+}
 
 async function loadFindings() {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
@@ -84,12 +85,13 @@ async function loadFindings() {
     if (systemId.value) params.set('system_id', systemId.value)
     if (filterTarget.value) params.set('target', filterTarget.value)
     const res = await api.page(`/api/findings?${params}`)
+    if (seq !== loadSeq) return
     findings.value = res.items
     total.value = res.total
   } catch (e) {
-    error.value = e.message
+    if (seq === loadSeq) error.value = e.message
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -116,7 +118,7 @@ async function submitSnooze() {
       reason: snoozeReason.value,
     })
     showSnoozeModal.value = false
-    await loadFindings()
+    await Promise.all([loadFindings(), loadCounts()])
   } catch (e) {
     snoozeError.value = e.message
   } finally {
@@ -129,11 +131,20 @@ function sevBadge(sev) {
 }
 
 function syncRoute() {
-  router.replace({ query: { ...(filterSeverity.value && { severity: filterSeverity.value }), ...(query.value && { q: query.value }),
-    ...(filterSource.value && { source: filterSource.value }), ...(mode.value === 'list' && { view: 'list' }),
+  router.replace({ query: {
+    ...(filterSeverity.value && { severity: filterSeverity.value }),
+    ...(filterStatus.value && filterStatus.value !== 'open' && { status: filterStatus.value }),
+    ...(query.value && { q: query.value }),
+    ...(filterSource.value && { source: filterSource.value }),
+    ...(onlyKev.value && { kev: 'true' }),
+    ...(onlyExposed.value && { exposed: 'true' }),
+    ...(onlyFix.value && { has_fix: 'true' }),
+    ...(onlyFixable.value && { fixable: 'true' }),
+    ...(mode.value === 'list' && { view: 'list' }),
     ...(mode.value === 'hosts' && hostId.value && { host: hostId.value }),
     ...(mode.value === 'list' && systemId.value && { system_id: systemId.value }),
-    ...(mode.value === 'list' && filterTarget.value && { target: filterTarget.value }) } })
+    ...(mode.value === 'list' && filterTarget.value && { target: filterTarget.value }),
+  } })
 }
 
 function applyFilters() {
@@ -187,17 +198,22 @@ watch(() => route.query.q, (q) => {
   if ((q || '') !== query.value) {
     query.value = q || ''
     offset.value = 0
-    loadFindings()
+    if (mode.value === 'hosts') hostParams.value = currentParams()
+    else loadFindings()
   }
 })
 
 const targetLabel = (t) => (t === 'host' ? 'Host packages' : t.replace(/^image:/, ''))
 
-useLive(['findings'], () => (mode.value === 'hosts' ? byHost.value?.load() : loadFindings()), 1500)
+useLive(['findings'], () => {
+  loadCounts()
+  if (mode.value === 'hosts') byHost.value?.load()
+  else loadFindings()
+}, 1500)
 
-onMounted(async () => {
+onMounted(() => {
   if (mode.value === 'list') loadFindings()
-  try { counts.value = (await api.get('/api/overview')).findings } catch { /* Zähler sind optional */ }
+  loadCounts()
 })
 </script>
 
@@ -330,7 +346,7 @@ onMounted(async () => {
   </section>
 
   <!-- Snooze -->
-  <Modal v-if="showSnoozeModal" :footer="false" @close="showSnoozeModal = false">
+  <Modal v-if="showSnoozeModal" label="Snooze finding" :footer="false" @close="showSnoozeModal = false">
     <h2>Snooze {{ selectedFinding?.cve_id }}</h2>
     <p class="subtitle">System: {{ selectedFinding?.system_name }} · Component: {{ selectedFinding?.component }}</p>
 
@@ -404,5 +420,4 @@ td .truncate { max-width: 28ch; }
 .pager { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding-top: 1rem; margin-top: 0.5rem; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.8125rem; }
 .back { margin-bottom: 0.75rem; }
 .scope { margin: 0 0 0.75rem; }
-.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

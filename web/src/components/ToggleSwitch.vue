@@ -5,16 +5,15 @@ defineProps({
   id: { type: String, default: '' },
   label: { type: String, default: '' },
   describedby: { type: String, default: '' }, // id of a visible explanation next to the switch
-  size: { type: String, default: 'default' }, // 'default' | 'lg'
   disabled: { type: Boolean, default: false },
 })
 
-defineEmits(['update:modelValue', 'change'])
+defineEmits(['update:modelValue'])
 </script>
 
 <template>
   <label
-    :class="['toggle-wrapper', `size-${size}`, { 'is-active': modelValue, 'is-disabled': disabled }]"
+    :class="['toggle-wrapper', { 'is-active': modelValue, 'is-disabled': disabled }]"
     :for="id || undefined"
   >
     <input
@@ -28,7 +27,7 @@ defineEmits(['update:modelValue', 'change'])
       :aria-label="label || undefined"
       :aria-describedby="describedby || undefined"
       class="toggle-input"
-      @change="$emit('update:modelValue', $event.target.checked); $emit('change', $event.target.checked)"
+      @change="$emit('update:modelValue', $event.target.checked)"
     />
     <span class="toggle-track" aria-hidden="true">
       <span class="toggle-thumb" />
@@ -67,6 +66,9 @@ defineEmits(['update:modelValue', 'change'])
   display: inline-flex;
   align-items: center;
   position: relative;
+  width: 44px;
+  height: 24px;
+  padding: 2px;
   border-radius: var(--radius-pill);
   background: var(--surface-3);
   border: 1px solid var(--line-strong);
@@ -76,45 +78,19 @@ defineEmits(['update:modelValue', 'change'])
   box-sizing: border-box;
 }
 
-/* Default Size */
-.size-default .toggle-track {
-  width: 44px;
-  height: 24px;
-  padding: 2px;
-}
-
-.size-default .toggle-thumb {
-  width: 18px;
-  height: 18px;
-}
-
-.size-default.is-active .toggle-thumb {
-  transform: translateX(20px);
-}
-
-/* Large / Dominant Size */
-.size-lg .toggle-track {
-  width: 54px;
-  height: 30px;
-  padding: 3px;
-}
-
-.size-lg .toggle-thumb {
-  width: 22px;
-  height: 22px;
-}
-
-.size-lg.is-active .toggle-thumb {
-  transform: translateX(24px);
-}
-
 .toggle-thumb {
   display: block;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   background: var(--text-2);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
   transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1),
               background-color 0.2s ease;
+}
+
+.toggle-wrapper.is-active .toggle-thumb {
+  transform: translateX(20px);
 }
 
 .toggle-wrapper:hover:not(.is-disabled) .toggle-track {

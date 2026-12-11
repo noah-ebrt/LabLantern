@@ -7,12 +7,12 @@ host (recommend.image_action mit der Registry-Prüfung): ist es schon das neuest
 Reiner Code aus Inventar und Funden, keine KI."""
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from sqlalchemy import case, func, select
 
 from .coverage import SCAN_MAX_AGE_HOURS
-from .earlywarning import PACKAGE_MANAGERS, UPGRADE, purge_kernels
+from .osinfo import PACKAGE_MANAGERS, UPGRADE, purge_kernels
 from .findgroups import image_statuses
 from .models import EarlyWarning, Finding, ScanRun, System, put_setting, setting
 from .products import load_state
@@ -133,9 +133,10 @@ def next_steps(s, counts: dict, cov: dict, last: ScanRun | None, now: datetime) 
             continue
         fix_n = func.sum(case((Finding.fixed_version != "", 1), else_=0))   # Summe über Vergleiche wäre ein Boolean
         kev_n = func.sum(case((Finding.kev.is_(True), 1), else_=0))
+        from .coverage import SCANNER_SOURCES
         groups = s.execute(select(Finding.system_id, Finding.target, func.count(Finding.id), fix_n, kev_n)
                            .where(Finding.status == "open", Finding.severity == severity,
-                                  Finding.source.in_(("grype", "osv", "both")))
+                                  Finding.source.in_(SCANNER_SOURCES))
                            .group_by(Finding.system_id, Finding.target)
                            .order_by(kev_n.desc(), func.count(Finding.id).desc())).all()
         if severity == "hoch":   # „hoch“: eine Zusammenfassung, die Einzelheiten stehen in der Fundliste
@@ -187,7 +188,7 @@ def next_steps(s, counts: dict, cov: dict, last: ScanRun | None, now: datetime) 
     updates = [r for r in cov["systems"] if (r["checks"].get("sicherheitsupdates") or {}).get("status") == "fund"]
     for r in updates[:MAX_GROUPS]:
         sys = systems.get(r["system_id"])
-        pm = PACKAGE_MANAGERS.get(json.loads(sys.inventory_json or "{}").get("os_id", ""), "") if sys else ""
+        pm = PACKAGE_MANAGERS.get(_inventory(sys).get("os_id", ""), "") if sys else ""
         check = r["checks"]["sicherheitsupdates"]
         steps.append(_step("gelb", f"Security updates pending on {r['system_name']}", check.get("detail") or "",
                            command=check.get("command") or FULL_UPGRADE.get(pm, ""),

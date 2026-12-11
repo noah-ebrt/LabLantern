@@ -98,7 +98,12 @@ func SaveConfig(path string, cfg *Config, caPEM []byte) error {
 		return fmt.Errorf("cannot protect directory %s: %w", dir, err)
 	}
 	cfg.CAFile = CAFilePath(path)
-	if err := os.WriteFile(cfg.CAFile, caPEM, 0o644); err != nil {
+	caTmp := cfg.CAFile + ".tmp"
+	if err := os.WriteFile(caTmp, caPEM, 0o644); err != nil {
+		return fmt.Errorf("cannot write %s: %w", caTmp, err)
+	}
+	if err := os.Rename(caTmp, cfg.CAFile); err != nil {
+		_ = os.Remove(caTmp)
 		return fmt.Errorf("cannot write %s: %w", cfg.CAFile, err)
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
@@ -109,9 +114,10 @@ func SaveConfig(path string, cfg *Config, caPEM []byte) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("cannot write %s: %w", tmp, err)
 	}
+	shareWithDaemon(dir, tmp)
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	shareWithDaemon(dir, path)
 	return nil
 }

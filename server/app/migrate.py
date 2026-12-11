@@ -22,7 +22,11 @@ def add_missing_columns(engine: Engine) -> None:
                     )
                 ddl = f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col.type.compile(engine.dialect)}'
                 if default is not None:
-                    ddl += " DEFAULT '" + str(default.arg).replace("'", "''") + "'"
+                    arg = default.arg
+                    if isinstance(arg, str):
+                        ddl += " DEFAULT '" + arg.replace("'", "''") + "'"
+                    else:
+                        ddl += f" DEFAULT ({arg.compile(dialect=engine.dialect)})"
                 if not col.nullable:
                     ddl += " NOT NULL"
                 conn.execute(text(ddl))

@@ -11,7 +11,6 @@ import SettingsFold from './SettingsFold.vue'
 import SettingsList from './SettingsList.vue'
 import SettingsSection from './SettingsSection.vue'
 
-const PIDS = ['anthropic', 'openai', 'c1']
 const PLACEHOLDER = { anthropic: 'sk-ant-api03-…', openai: 'sk-…', c1: '' }
 // Aufgaben in der Reihenfolge der Anzeige; web = nur Modelle mit Websuche
 const TASKS = [

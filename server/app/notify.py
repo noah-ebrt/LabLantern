@@ -145,9 +145,11 @@ def notify_via_apprise(ctx: Context, title: str, body: str, html: str | None = N
     """Standard-Kanal des Servers: die in der Oberfläche hinterlegten Apprise-URLs, die diese Art bekommen.
 
     Ohne eigene HTML-Vorlage bekommt Mail den Klartext im gemeinsamen Rahmen, damit jede Mail gleich aussieht."""
-    urls = load_notification_urls(ctx, kind)
+    channels = load_channels(ctx)
+    defaults = load_defaults(ctx)
+    urls = [_with_priority(c["url"], kind) for c in channels if channel_gets(c, kind, defaults)]
     if not urls:
-        if load_channels(ctx):
+        if channels:
             return False, f"No channel gets {EVENTS.get(kind, {}).get('label', kind).lower()}"
         return False, "No notification channels configured"
     if html is None and any(scheme_of(u) in MAIL_SCHEMES for u in urls):

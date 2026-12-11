@@ -20,7 +20,7 @@ function pick(hit) {
 
 function onKey(e) {
   const last = hits.value.length - 1
-  if (e.key === 'ArrowDown') { e.preventDefault(); open.value = true; cursor.value = Math.min(cursor.value + 1, last) }
+  if (e.key === 'ArrowDown') { e.preventDefault(); open.value = true; cursor.value = last >= 0 ? Math.min(cursor.value + 1, last) : 0 }
   else if (e.key === 'ArrowUp') { e.preventDefault(); cursor.value = Math.max(cursor.value - 1, 0) }
   else if (e.key === 'Enter') { e.preventDefault(); if (hits.value[cursor.value]) pick(hits.value[cursor.value]) }
   else if (e.key === 'Escape') { open.value = false }

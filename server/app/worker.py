@@ -51,7 +51,7 @@ class ServerClient:
             except urllib.error.HTTPError as e:
                 reason = e.read(300).decode("utf-8", "replace").strip()
                 raise ServerError(f"HTTP {e.code} from {path}: {reason}") from None
-            except (urllib.error.URLError, ConnectionError):
+            except (urllib.error.URLError, ConnectionError, TimeoutError):
                 if attempt == self.retries:
                     raise
                 time.sleep(self.retry_wait)
@@ -196,6 +196,7 @@ class Worker:
         found, status = self._osv(todo) if todo else ({}, self.osv_status())
         after = self.osv_db_key()   # der Aufruf kann die Datenbanken aktualisiert haben
         if store is not None and status.get("ok") and after:
+            store.mkdir(parents=True, exist_ok=True)
             for digest in todo:
                 try:
                     (store / f"{digest}.json").write_text(json.dumps({"db": after, "findings": found.get(digest, [])}))
@@ -239,7 +240,7 @@ class Worker:
                 path = Path(tmp) / f"{entry['id']}.cdx.json"
                 try:
                     self.client.download_sbom(job["id"], entry["id"], path)
-                except urllib.error.URLError as e:
+                except (ServerError, urllib.error.URLError) as e:
                     systems.append({"system_id": entry["id"], "ok": False, "findings": [],
                                     "error": f"SBOM download failed ({getattr(e, 'reason', e)})"[:500]})
                     continue
@@ -327,10 +328,6 @@ class Worker:
         else:
             files[digest] = path
         return digest
-
-
-def _noop() -> None:
-    pass
 
 
 def scanners_from_env(env) -> str:

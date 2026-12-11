@@ -79,7 +79,9 @@ def connector_exposed(s) -> dict[int, dict[str, list[str]]]:
     for src, state in _states(s):
         for sid, names in (state.get("exposed") or {}).items():
             for name in names:
-                out.setdefault(int(sid), {}).setdefault(name, []).append(src.short)
+                lst = out.setdefault(int(sid), {}).setdefault(name, [])
+                if src.short not in lst:
+                    lst.append(src.short)
     return out
 
 

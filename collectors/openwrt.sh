@@ -9,7 +9,9 @@ D=${LL_DIR:-/etc/lablantern-collector}
 # shellcheck source=/dev/null # setzt DISTRIB_RELEASE
 . /etc/openwrt_release
 
-esc() { sed 's/\\/\\\\/g; s/"/\\"/g'; }
+TAB=$(printf '\t')
+CR=$(printf '\r')
+esc() { sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/${TAB}/\\\\t/g; s/${CR}//g"; }
 
 packages() {   # "name version" je Zeile
 	if command -v opkg >/dev/null 2>&1; then
@@ -29,4 +31,4 @@ printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$(cat "$D/t
 		"$(printf %s "$DISTRIB_RELEASE" | esc)"
 	packages | esc | awk -v e="$eco" '{printf "%s{\"ecosystem\":\"%s\",\"name\":\"%s\",\"version\":\"%s\"}", (NR > 1 ? "," : ""), e, $1, $2}'
 	printf ']}'
-} | curl -fsS --cacert "$D/ca.crt" -H @"$H" --data-binary @- "$(cat "$D/url")/api/collector/v1/report"
+} | curl -fsS --max-time 300 --cacert "$D/ca.crt" -H @"$H" --data-binary @- "$(cat "$D/url")/api/collector/v1/report"

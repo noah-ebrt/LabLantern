@@ -434,8 +434,18 @@ type service struct{ log io.Writer }
 
 func (s *service) Execute(_ []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending}
+	done := make(chan struct{})
+	var stopping sync.Mutex
+	var stopRequested bool
 	go func() {
+		defer close(done)
 		code := run(os.Args[1:], s.log, s.log, collector.DefaultEnv())
+		stopping.Lock()
+		wasStopped := stopRequested
+		stopping.Unlock()
+		if wasStopped {
+			return
+		}
 		// Der Daemon endet von selbst nur nach einem Update oder einem Fehler. Ohne "gestoppt" zu melden beenden:
 		// Dann greift die Neustart-Regel des Dienstes.
 		if code == 0 {
@@ -450,6 +460,14 @@ func (s *service) Execute(_ []string, requests <-chan svc.ChangeRequest, status 
 			status <- c.CurrentStatus
 		case svc.Stop, svc.Shutdown:
 			status <- svc.Status{State: svc.StopPending}
+			stopping.Lock()
+			stopRequested = true
+			stopping.Unlock()
+			stopDaemon()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+			}
 			return false, 0
 		}
 	}

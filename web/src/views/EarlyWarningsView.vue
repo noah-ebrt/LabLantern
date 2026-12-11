@@ -5,7 +5,8 @@ import { api } from '../api.js'
 import { useLive } from '../live.js'
 import { fmtDateTime, fmtDay, timeAgo } from '../time.js'
 import Icon from '../components/Icon.vue'
-import { label } from '../labels.js'
+import { label, nvdUrl } from '../labels.js'
+import { useClipboard } from '../composables/useClipboard.js'
 
 // KI-Frühwarnungen (PLAN Abschnitt 5): Feed-Einträge und Treffer der Web-Recherche mit Einstufung, Stufe und Schritten.
 // Reihenfolge kommt vom Server: betroffen, unklar, wartend, nicht betroffen; darin höhere Stufe, dann neueste zuerst.
@@ -38,17 +39,22 @@ const productsText = ref('')
 const configMsg = ref(null)
 const saving = ref(false)
 const research = ref({ enabled: true, verify: true })
-const copied = ref('')
+const { copied, copy: copyClip } = useClipboard(1600)
 let poll = null
+let coveragePoll = null
+let loadSeq = 0
 
 async function load() {
+  const seq = ++loadSeq
   try {
-    data.value = await api.get(`/api/early-warnings${filter.value ? `?status=${filter.value}` : ''}`)
+    const res = await api.get(`/api/early-warnings${filter.value ? `?status=${filter.value}` : ''}`)
+    if (seq !== loadSeq) return
+    data.value = res
     error.value = ''
   } catch (e) {
-    error.value = e.message
+    if (seq === loadSeq) error.value = e.message
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -97,6 +103,7 @@ async function saveConfig() {
 
 // Der Durchgang läuft im Hintergrund: warten, bis sein Zeitstempel sich ändert (höchstens 3 min, mit Recherche 6)
 async function checkNow(withResearch = false) {
+  stopPoll()
   const before = data.value?.state?.at
   checking.value = withResearch ? 'research' : 'feeds'
   error.value = ''
@@ -117,7 +124,15 @@ function stopPoll() {
   poll = null
   checking.value = false
 }
-onBeforeUnmount(() => poll && clearInterval(poll))
+function stopCoveragePoll() {
+  clearInterval(coveragePoll)
+  coveragePoll = null
+  coverageBusy.value = false
+}
+onBeforeUnmount(() => {
+  clearInterval(poll)
+  clearInterval(coveragePoll)
+})
 
 // Abdeckungsprüfung: läuft im Hintergrund (KEV und GitHub, unter einer Minute); danach neu laden
 const coverageBusy = ref(false)
@@ -137,18 +152,16 @@ const days = (n) => `${n} day${n === 1 ? '' : 's'}`
 const coverageGaps = computed(() => (coverage.value?.kev || []).filter((r) => r.status !== 'early'))
 const coveragePossible = computed(() => (coverage.value?.ghsa || []).filter((a) => a.status === 'possible'))
 async function checkCoverage() {
+  stopCoveragePoll()
   const before = coverage.value?.at
   coverageBusy.value = true
   error.value = ''
   try {
     await api.post('/api/early-warnings/coverage-check')
     const started = Date.now()
-    const wait = setInterval(async () => {
+    coveragePoll = setInterval(async () => {
       await load()
-      if (coverage.value?.at !== before || Date.now() - started > 120000) {
-        clearInterval(wait)
-        coverageBusy.value = false
-      }
+      if (coverage.value?.at !== before || Date.now() - started > 120000) stopCoveragePoll()
     }, 3000)
   } catch (e) {
     error.value = e.message
@@ -186,7 +199,7 @@ const feedErrors = computed(() => Object.entries(state.value.feed_errors || {}).
   // Release-Feeds liegen alle auf github.com: dort zählt das Repo
   try { const u = new URL(url); return { host: u.hostname === 'github.com' ? u.pathname.replace(/\/releases\.atom$/, '').slice(1) : u.hostname, url, err } } catch { return { host: url, url, err } }
 }))
-const lastPass = computed(() => (state.value.at ? timeAgo(new Date(state.value.at * 1000).toISOString()) : 'never'))
+const lastPass = computed(() => (state.value.at ? timeAgo(state.value.at) : 'never'))
 // Gleiche Produkte auf mehreren Wegen gefunden: je Produkt und Host einmal
 const where = (w) => [...new Map(w.matched.map((m) => [`${m.product}@${m.system}`, m])).values()]
 const researchState = computed(() => data.value?.research?.state || {})
@@ -195,17 +208,11 @@ const researchText = computed(() => {
   if (!r || !data.value.ai_configured) return null
   if (!r.enabled) return 'off'
   if (!researchState.value.at) return 'not run yet'
-  return timeAgo(new Date(researchState.value.at * 1000).toISOString())
+  return timeAgo(researchState.value.at)
 })
 
 // Je Schaltfläche (Warnung und Schritt): gleiche Befehle auf mehreren Hosts zeigen „Copied“ nur dort, wo geklickt wurde
-async function copy(id, text) {
-  try {
-    await navigator.clipboard.writeText(text)
-    copied.value = id
-    setTimeout(() => { if (copied.value === id) copied.value = '' }, 1600)
-  } catch { /* ohne Clipboard-Rechte bleibt der Befehl markierbar */ }
-}
+const copy = (id, text) => copyClip(text, id)
 
 onMounted(load)
 useLive(['findings', 'settings'], load, 3000)
@@ -260,7 +267,7 @@ useLive(['findings', 'settings'], load, 3000)
     <Icon name="x" :size="15" />
     <div>
       <strong>The early warning is not working fully</strong>
-      <span v-for="p in data.health" :key="p.key" class="subtext">{{ p.text }} <template v-if="p.since">(since {{ timeAgo(new Date(p.since * 1000).toISOString()) }})</template></span>
+      <span v-for="p in data.health" :key="p.key" class="subtext">{{ p.text }} <template v-if="p.since">(since {{ timeAgo(p.since) }})</template></span>
     </div>
   </div>
 
@@ -269,7 +276,7 @@ useLive(['findings', 'settings'], load, 3000)
       <div>
         <h2>Coverage check</h2>
         <p v-if="coverage" class="subtext">
-          Exploited issues (CISA KEV) for your products in the last {{ coverage.window_days }} days · checked {{ timeAgo(new Date(coverage.at * 1000).toISOString()) }}
+          Exploited issues (CISA KEV) for your products in the last {{ coverage.window_days }} days · checked {{ timeAgo(coverage.at) }}
         </p>
         <p v-else class="subtext">Not run yet. Once a week LabLantern checks whether the early warning caught every actively exploited issue for your products.</p>
         <p v-for="(e, src) in coverage?.errors || {}" :key="src" class="subtext text-danger">{{ e }}</p>
@@ -389,7 +396,7 @@ useLive(['findings', 'settings'], load, 3000)
             </span>
           </div>
           <div v-if="w.cves.length" class="ew-cves">
-            <a v-for="c in w.cves" :key="c" :href="`https://nvd.nist.gov/vuln/detail/${c}`" target="_blank" rel="noopener" class="mono">{{ c }}</a>
+            <a v-for="c in w.cves" :key="c" :href="nvdUrl(c)" target="_blank" rel="noopener" class="mono">{{ c }}</a>
           </div>
         </div>
 

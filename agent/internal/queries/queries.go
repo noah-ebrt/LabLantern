@@ -72,13 +72,15 @@ func uptime() (string, error) {
 		l[0], l[1], l[2]), nil
 }
 
-// listeningPorts liest die Sockets aus dem Netz-Namespace von PID 1 (der Sammler selbst hat kein Netz)
-// und ordnet sie, wo lesbar, dem Prozess zu.
-func listeningPorts() (string, error) {
-	owners := socketOwners()
-	type row struct{ proto, addr, proc string }
-	var rows []row
-	for _, proto := range []string{"tcp", "tcp6", "udp", "udp6"} {
+type procSocket struct {
+	proto     string
+	localAddr string
+	inode     string
+}
+
+func readListeningSockets(protos []string) []procSocket {
+	var out []procSocket
+	for _, proto := range protos {
 		data, err := os.ReadFile(filepath.Join(ProcRoot, "1", "net", proto))
 		if err != nil {
 			continue
@@ -93,16 +95,28 @@ func listeningPorts() (string, error) {
 			if !listening {
 				continue
 			}
-			addr, ok := parseAddr(f[1])
-			if !ok {
-				continue
-			}
-			proc := owners[f[9]].name
-			if proc == "" {
-				proc = "-"
-			}
-			rows = append(rows, row{strings.TrimSuffix(proto, "6"), addr, proc})
+			out = append(out, procSocket{proto: proto, localAddr: f[1], inode: f[9]})
 		}
+	}
+	return out
+}
+
+// listeningPorts liest die Sockets aus dem Netz-Namespace von PID 1 (der Sammler selbst hat kein Netz)
+// und ordnet sie, wo lesbar, dem Prozess zu.
+func listeningPorts() (string, error) {
+	owners := socketOwners()
+	type row struct{ proto, addr, proc string }
+	var rows []row
+	for _, s := range readListeningSockets([]string{"tcp", "tcp6", "udp", "udp6"}) {
+		addr, ok := parseAddr(s.localAddr)
+		if !ok {
+			continue
+		}
+		proc := owners[s.inode].name
+		if proc == "" {
+			proc = "-"
+		}
+		rows = append(rows, row{strings.TrimSuffix(s.proto, "6"), addr, proc})
 	}
 	if len(rows) == 0 {
 		return "", fmt.Errorf("no socket table readable")
@@ -174,7 +188,7 @@ type Listener struct {
 	Container string
 }
 
-var dockerCgroup = regexp.MustCompile(`docker[-/]([0-9a-f]{64})`)
+var containerCgroup = regexp.MustCompile(`(?:docker[-/]|libpod-)([0-9a-f]{64})`)
 
 // TCPListeners: lauschende TCP-Ports im Netz-Namespace von PID 1 mit Container-Zuordnung über die cgroup.
 // Damit ordnet der Master Proxy- und Router-Ziele auch Containern ohne veröffentlichte Ports zu.
@@ -182,32 +196,22 @@ func TCPListeners() []Listener {
 	owners := socketOwners()
 	var out []Listener
 	seen := map[Listener]bool{}
-	for _, proto := range []string{"tcp", "tcp6"} {
-		data, err := os.ReadFile(filepath.Join(ProcRoot, "1", "net", proto))
+	for _, s := range readListeningSockets([]string{"tcp", "tcp6"}) {
+		_, portHex, _ := strings.Cut(s.localAddr, ":")
+		port, err := strconv.ParseUint(portHex, 16, 16)
 		if err != nil {
 			continue
 		}
-		for _, line := range strings.Split(string(data), "\n")[1:] {
-			f := strings.Fields(line)
-			if len(f) < 10 || f[3] != "0A" {
-				continue
+		l := Listener{Port: int(port)}
+		if o, ok := owners[s.inode]; ok {
+			cg, _ := os.ReadFile(filepath.Join(o.pid, "cgroup"))
+			if m := containerCgroup.FindSubmatch(cg); m != nil {
+				l.Container = string(m[1])
 			}
-			_, portHex, _ := strings.Cut(f[1], ":")
-			port, err := strconv.ParseUint(portHex, 16, 16)
-			if err != nil {
-				continue
-			}
-			l := Listener{Port: int(port)}
-			if o, ok := owners[f[9]]; ok {
-				cg, _ := os.ReadFile(filepath.Join(o.pid, "cgroup"))
-				if m := dockerCgroup.FindSubmatch(cg); m != nil {
-					l.Container = string(m[1])
-				}
-			}
-			if !seen[l] {
-				seen[l] = true
-				out = append(out, l)
-			}
+		}
+		if !seen[l] {
+			seen[l] = true
+			out = append(out, l)
 		}
 	}
 	return out

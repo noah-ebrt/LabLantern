@@ -37,6 +37,7 @@ export const hoursSince = (v) => {
 }
 export const ago = (h) => (h === null || h === undefined ? 'never' : h < 1 / 60 ? 'just now' : h < 1 ? `${Math.round(h * 60)} min ago` : h < 48 ? `${Math.round(h)} h ago` : `${Math.round(h / 24)} d ago`)
 export const timeAgo = (v) => ago(hoursSince(v))
+export const isoDay = (days) => new Date(Date.now() + days * 864e5).toISOString().slice(0, 10)
 
 export async function loadTimeZone() {
   try {

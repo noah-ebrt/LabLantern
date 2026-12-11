@@ -9,21 +9,21 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 
-from .agent_api import COMMAND_TTL, SENT_TIMEOUT, _version, agent_system
+from .agent_api import COMMAND_TTL, SENT_TIMEOUT, agent_system
 from .context import Context
 from .guards import Guards
 from .models import AgentCommand, System
 from .scanrun import agent_should_report, remove_system_files
+from .util import version_tuple
 
 
 def trust_for_agents(s):
     from .passkeys import trust_for_agents as t   # spät importiert: passkeys importiert agent_api
     return t(s)
 
-QUERIES = ("disk_usage", "failed_units", "listening_ports", "uptime")
 MAX_QUEUED = 5
 MAX_WAIT = 45           # Long-Poll; unter dem 60-s-Timeout des Agenten
-ONLINE_WINDOW = 120.0
+CONTACT_WRITE_INTERVAL = 15.0   # last_contact höchstens alle 15 s schreiben (ONLINE_WINDOW = 120 s)
 MAX_OUTPUT = 64 * 1024
 
 
@@ -37,18 +37,15 @@ class ResultIn(BaseModel):
     output: str = Field(default="", max_length=MAX_OUTPUT)
 
 
-def is_online(ctx: Context, system: System) -> bool:
-    return system.last_contact is not None and ctx.clock() - system.last_contact < ONLINE_WINDOW
-
-
-def _expire(ctx: Context, s) -> None:
-    s.execute(update(AgentCommand)
-              .where(AgentCommand.status == "queued", AgentCommand.created_at < ctx.clock() - COMMAND_TTL)
-              .values(status="expired", finished_at=ctx.clock()))
-    s.execute(update(AgentCommand)
-              .where(AgentCommand.status == "sent", AgentCommand.sent_at < ctx.clock() - SENT_TIMEOUT)
-              .values(status="failed", finished_at=ctx.clock(),
-                      output="No answer from the agent within 15 minutes"))
+def _expire(ctx: Context, s) -> bool:
+    r1 = s.execute(update(AgentCommand)
+                   .where(AgentCommand.status == "queued", AgentCommand.created_at < ctx.clock() - COMMAND_TTL)
+                   .values(status="expired", finished_at=ctx.clock()))
+    r2 = s.execute(update(AgentCommand)
+                   .where(AgentCommand.status == "sent", AgentCommand.sent_at < ctx.clock() - SENT_TIMEOUT)
+                   .values(status="failed", finished_at=ctx.clock(),
+                           output="No answer from the agent within 15 minutes"))
+    return bool(r1.rowcount or r2.rowcount)
 
 
 def command_dict(c: AgentCommand) -> dict:
@@ -91,8 +88,8 @@ def build_commands_router(ctx: Context, guards: Guards) -> APIRouter:
     @router.get("/systems/{system_id}/commands")
     def list_commands(system_id: int, _found=Depends(guards.require_session)):
         with ctx.session_factory() as s:
-            _expire(ctx, s)
-            s.commit()
+            if _expire(ctx, s):
+                s.commit()
             rows = s.scalars(select(AgentCommand).where(AgentCommand.system_id == system_id)
                              .order_by(AgentCommand.id.desc()).limit(20)).all()
             return [command_dict(c) for c in rows]
@@ -102,28 +99,39 @@ def build_commands_router(ctx: Context, guards: Guards) -> APIRouter:
     def _claim(authorization: str | None) -> dict | None:
         with ctx.session_factory() as s:
             system = agent_system(s, authorization)
-            system.last_contact = ctx.clock()
-            _expire(ctx, s)
+            now = ctx.clock()
+            dirty = False
+            if system.last_contact is None or now - system.last_contact >= CONTACT_WRITE_INTERVAL:
+                system.last_contact = now
+                dirty = True
+            if _expire(ctx, s):
+                dirty = True
             rows = s.scalars(select(AgentCommand).where(AgentCommand.system_id == system.id,
                                                         AgentCommand.status == "queued")
                              .order_by(AgentCommand.id).limit(MAX_QUEUED)).all()
             for c in rows:
-                c.status, c.sent_at = "sent", ctx.clock()
-            s.commit()
+                c.status, c.sent_at = "sent", now
+                dirty = True
             # Ein Update startet den Agenten neu, bevor er antworten kann: erledigt, sobald er die Version meldet
             for c in s.scalars(select(AgentCommand).where(AgentCommand.system_id == system.id,
                                                           AgentCommand.type == "update_agent",
                                                           AgentCommand.status == "sent")):
                 target = json.loads(c.params_json or "{}").get("version", "")
-                if target and _version(system.agent_version) >= _version(target):
-                    c.status, c.finished_at, c.output = "done", ctx.clock(), f"Agent now runs {system.agent_version}"
-            s.commit()
+                if target and version_tuple(system.agent_version) >= version_tuple(target):
+                    c.status, c.finished_at, c.output = "done", now, f"Agent now runs {system.agent_version}"
+                    dirty = True
+            if dirty:
+                s.commit()
             cmds = [{"id": c.id, "type": c.type, "params": json.loads(c.params_json or "{}")} for c in rows]
-            report = agent_should_report(ctx, system)
+            report = agent_should_report(ctx, system, s=s)
             trust = trust_for_agents(s)
         if report or cmds:
             return {"report": report, "commands": cmds, "passkeys": trust}
         return None
+
+    def _empty_reply() -> dict:
+        with ctx.session_factory() as s:
+            return {"report": False, "commands": [], "passkeys": trust_for_agents(s)}
 
     @router.post("/agent/commands/next")
     async def next_commands(wait: int = 0, authorization: str | None = Header(None)):
@@ -135,8 +143,7 @@ def build_commands_router(ctx: Context, guards: Guards) -> APIRouter:
             found = await asyncio.to_thread(_claim, authorization)
             if found is not None or loop.time() >= deadline:
                 if found is None:
-                    with ctx.session_factory() as s:
-                        return {"report": False, "commands": [], "passkeys": trust_for_agents(s)}
+                    return await asyncio.to_thread(_empty_reply)
                 return found
             await asyncio.sleep(1)
 

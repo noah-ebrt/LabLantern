@@ -98,7 +98,11 @@ func meminfo(text string) map[string]int64 {
 }
 
 func collectHardware(env Env, r *HostReport) {
-	hw := &Hardware{Updates: []DriverUpdate{}, Virtual: virtualized(env), CPUFlaws: map[string]string{}}
+	collectHardwareWith(env, r, virtualized(env), meminfo(readText(env, "/proc/meminfo")))
+}
+
+func collectHardwareWith(env Env, r *HostReport, isVirtual bool, mem map[string]int64) {
+	hw := &Hardware{Updates: []DriverUpdate{}, Virtual: isVirtual, CPUFlaws: map[string]string{}}
 	r.Hardware = hw
 	dmi := func(name string) string { return clip(readText(env, "/sys/class/dmi/id/"+name), 100) }
 	hw.Vendor, hw.Model = dmi("sys_vendor"), dmi("product_name")
@@ -122,7 +126,7 @@ func collectHardware(env Env, r *HostReport) {
 			}
 		}
 	}
-	hw.MemoryBytes = meminfo(readText(env, "/proc/meminfo"))["MemTotal"]
+	hw.MemoryBytes = mem["MemTotal"]
 	hw.GPUs = linuxGPUs(env)
 	flaws, _ := env.Glob("/sys/devices/system/cpu/vulnerabilities/*")
 	for _, p := range flaws[:min(len(flaws), 40)] {
@@ -195,6 +199,10 @@ func fwupdUpdates(env Env, hw *Hardware) {
 }
 
 func collectStats(env Env, r *HostReport) {
+	collectStatsWith(env, r, meminfo(readText(env, "/proc/meminfo")))
+}
+
+func collectStatsWith(env Env, r *HostReport, mem map[string]int64) {
 	st := &Stats{}
 	r.Stats = st
 	for _, line := range strings.Split(readText(env, "/proc/stat"), "\n") {
@@ -208,7 +216,7 @@ func collectStats(env Env, r *HostReport) {
 			st.LoadAvg = append(st.LoadAvg, v)
 		}
 	}
-	st.MemoryAvailable = meminfo(readText(env, "/proc/meminfo"))["MemAvailable"]
+	st.MemoryAvailable = mem["MemAvailable"]
 	if out, err := env.Run("df", "-P", "-B1", "/"); err == nil {
 		// letzte Zeile, von hinten gezählt: … Größe Belegt Frei Prozent Einhängepunkt
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")

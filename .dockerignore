@@ -3,6 +3,7 @@
 **/dist
 **/__pycache__
 **/.pytest_cache
+**/.git
 deploy/.env*
 docs
 agent
@@ -11,3 +12,7 @@ graft
 .claude
 .trail
 .playwright-mcp
+.superpowers
+.worktrees
+brag-output-*
+serverStatusLed-vulnwatch.md

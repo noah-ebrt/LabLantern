@@ -4,8 +4,9 @@ const LABELS = {
   kritisch: 'CRITICAL', hoch: 'HIGH', mittel: 'MEDIUM', info: 'INFO',
 }
 export const label = (v) => LABELS[v] ?? String(v ?? '').toUpperCase()
-export { fmtDateTime as fmtDate } from './time.js'
 export const fmtNum = (n) => (n ?? 0).toLocaleString('en-GB')
+export const nvdUrl = (cve) => `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve)}`
+export const ACTION_LABELS = { update_agent: 'Updating…', reboot: 'Rebooting…', uninstall: 'Removing…' }
 
 // Prüfungen der Abdeckungsmatrix (PLAN Abschnitt 6) in Anzeigereihenfolge
 export const CHECKS = [
@@ -48,7 +49,7 @@ export const hostVersion = (s) => (s.connector ? `${APPLIANCE_KINDS[s.connector.
 
 // Status eines Scan-Laufs
 export const RUN_ACTIVE = ['collecting', 'queued', 'running']
-export const RUN_STATUS = { success: 'Successful', partial: 'Partial (errors)', failed: 'Failed', collecting: 'Collecting data', queued: 'Queued', running: 'Scanning' }
+const RUN_STATUS = { success: 'Successful', partial: 'Partial (errors)', failed: 'Failed', collecting: 'Collecting data', queued: 'Queued', running: 'Scanning' }
 export const runLabel = (st) => RUN_STATUS[st] || st
 export const RUN_TRIGGER = { scheduled: 'daily run', manual: 'started by hand', short: 'short run' }
 export const runBadge = (st) => (st === 'success' ? 'badge ok' : RUN_ACTIVE.includes(st) ? 'badge neutral' : 'badge danger')

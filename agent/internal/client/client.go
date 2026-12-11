@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -34,6 +35,13 @@ type Client struct {
 
 // Rejected meldet, ob der Master dieses Agent-Token abgelehnt hat (gelöscht oder widerrufen).
 func (c *Client) Rejected() bool { return c.rejected }
+
+// CloseIdleConnections releases idle pooled HTTP connections.
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
 
 // FetchAndVerifyCA holt <server>/ca.crt und liefert es nur zurück, wenn sein Fingerabdruck stimmt.
 // Es wird dabei kein Geheimnis gesendet.
@@ -69,7 +77,7 @@ func FetchCA(serverURL string) ([]byte, string, error) {
 	}
 	resp, err := hc.Get(strings.TrimRight(serverURL, "/") + "/ca.crt")
 	if err != nil {
-		return nil, "", fmt.Errorf("Verbindungsfehler zu %s: %w", serverURL, err)
+		return nil, "", fmt.Errorf("connection error to %s: %w", serverURL, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
@@ -141,13 +149,14 @@ func (c *Client) post(path string, body any, bearer string) ([]byte, int, error)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("Verbindungsfehler zu %s: %w", c.serverURL+path, err)
+		return nil, 0, fmt.Errorf("connection error to %s: %w", c.serverURL+path, err)
 	}
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
-	if bearer != "" && (resp.StatusCode == http.StatusUnauthorized ||
-		(resp.StatusCode == http.StatusForbidden && strings.Contains(string(out), "revoked"))) {
-		c.rejected = true
+	if bearer != "" {
+		bodyText := string(out)
+		c.rejected = resp.StatusCode == http.StatusUnauthorized ||
+			(resp.StatusCode == http.StatusForbidden && (strings.Contains(bodyText, "revoked") || strings.Contains(bodyText, "widerrufen")))
 	}
 	return out, resp.StatusCode, nil
 }
@@ -247,9 +256,10 @@ type TrustOffer struct {
 	Assertion string `json:"assertion"`
 }
 
-// Download lädt eine Datei des Masters (z. B. ein Agent-Paket) nach dest; geprüft wird sie erst von root.
+// Download lädt eine Datei des Masters (z. B. ein Agent-Paket) atomar nach dest; geprüft wird sie erst von root.
 func (c *Client) Download(path, dest string, max int64) error {
-	resp, err := c.http.Get(c.serverURL + path)
+	dlClient := &http.Client{Timeout: 10 * time.Minute, Transport: c.http.Transport}
+	resp, err := dlClient.Get(c.serverURL + path)
 	if err != nil {
 		return fmt.Errorf("download of %s failed: %w", path, err)
 	}
@@ -257,18 +267,31 @@ func (c *Client) Download(path, dest string, max int64) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("download of %s failed: HTTP %d", path, resp.StatusCode)
 	}
-	f, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	f, err := os.CreateTemp(filepath.Dir(dest), ".dl-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	cleanup := func() { _ = os.Remove(tmp) }
 	n, err := io.Copy(f, io.LimitReader(resp.Body, max+1))
+	if err == nil {
+		err = f.Chmod(0o640)
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err == nil && n > max {
 		err = fmt.Errorf("download of %s is too large", path)
 	}
-	return err
+	if err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // NextCommands wartet bis zu wait Sekunden (Long-Poll), ob ein Report fällig ist oder Befehle anliegen.

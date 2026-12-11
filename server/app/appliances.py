@@ -139,7 +139,7 @@ class _WebSocket:
 
     def recv(self) -> str:
         parts, size = [], 0
-        while True:
+        for _ in range(10_000):
             b0, b1 = self._read(2)
             opcode, n = b0 & 0x0F, b1 & 0x7F
             if n == 126:
@@ -162,6 +162,7 @@ class _WebSocket:
                 parts.append(data)
                 if b0 & 0x80:
                     return b"".join(parts).decode()
+        raise ApplianceError("TrueNAS sent too many WebSocket control frames")
 
 
 class RpcError(ApplianceError):
@@ -181,10 +182,13 @@ class TrueNasClient:
         except _Refused:
             self._open(fingerprint, "/websocket")
             self.legacy = True
-            self.ws.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
-            if json.loads(self.ws.recv()).get("msg") != "connected":
+            try:
+                self.ws.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
+                if json.loads(self.ws.recv()).get("msg") != "connected":
+                    raise ApplianceError("TrueNAS refused the API session")
+            except Exception:
                 self.close()
-                raise ApplianceError("TrueNAS refused the API session")
+                raise
 
     def _open(self, fingerprint: str, path: str) -> None:
         try:
@@ -749,8 +753,18 @@ def _configs(s) -> dict[str, dict]:
 
 
 def _exposed(s, url: str) -> bool:
+    """True if any exposure source (NPM, router forwards, Cloudflare, Traefik) points at this appliance's host:port."""
+    from .exposure import sources
     _, host, port = _split(url)
-    return any(u.get("target") == f"{host}:{port}" for u in (setting(s, NPM_STATE) or {}).get("unmatched", []))
+    target = f"{host}:{port}"
+    for src in sources():
+        state = setting(s, src.state_key) or {}
+        for u in state.get("unmatched") or []:
+            if (u.get("target") == target
+                    or target in str(u.get("forward") or "")
+                    or target in str(u.get("service") or "")):
+                return True
+    return False
 
 
 def refresh_one(ctx: Context, sid: str, cfg: dict) -> dict:
@@ -794,6 +808,8 @@ def refresh_one(ctx: Context, sid: str, cfg: dict) -> dict:
         now = datetime.now(timezone.utc)
         with ctx.session_factory() as s:
             sys = s.get(System, int(sid))
+            if sys is None:
+                return {**state, "ok": False, "error": "system removed"}
             exposed = _exposed(s, cfg["url"])
             for d in desired:
                 d["internet_exposed"] = exposed
@@ -809,8 +825,9 @@ def refresh_one(ctx: Context, sid: str, cfg: dict) -> dict:
         log.warning("%s connector %s: %s", cfg["kind"], sid, e)
         with ctx.session_factory() as s:
             sys = s.get(System, int(sid))
-            sys.collection_errors = json.dumps({"connector": str(e)[:300]})
-            s.commit()
+            if sys is not None:
+                sys.collection_errors = json.dumps({"connector": str(e)[:300]})
+                s.commit()
         state.update(ok=False, error=str(e)[:300])
     return state
 
@@ -842,9 +859,10 @@ def connector_checks(sys: System, now: datetime, open_updates: int) -> dict[str,
     """Spalten der Abdeckungsmatrix für ein Connector-System: Versionen (und bei TrueNAS Apps und Neustart),
     alles andere gibt die API nicht her („na“, zählt nicht zur Abdeckung)."""
     from .coverage import CHECK_KEYS
+    from .util import safe_json_loads
 
-    data = json.loads(sys.inventory_json or "{}").get("connector") or {}
-    err = json.loads(sys.collection_errors or "{}").get("connector")
+    data = safe_json_loads(sys.inventory_json).get("connector") or {}
+    err = safe_json_loads(sys.collection_errors).get("connector")
     age = None if sys.last_seen is None else (now - sys.last_seen).total_seconds() / 3600
     checks = {k: ("na", "not available via the API") for k in CHECK_KEYS}
     problem = err or ("never read" if age is None else f"last read {age:.0f} h ago" if age > STALE_HOURS else "")
@@ -908,13 +926,16 @@ def build_appliances_router(ctx: Context, guards: Guards) -> APIRouter:
                     err := kept_secret_error(ctx.secrets, secret_name(sid), old.get("url"), url, "token"))):
                 raise HTTPException(422, "Token required" if sid is None else err)
             fp = old.get("fingerprint", "")
-            if url.startswith("https://") and (not fp or old.get("url") != url or body.trust_certificate):
-                try:
-                    fp = read_fingerprint(url)
-                except ApplianceError as e:
-                    raise HTTPException(422, str(e)) from None
-            elif not url.startswith("https://"):
-                fp = ""
+            need_fp = url.startswith("https://") and (not fp or old.get("url") != url or body.trust_certificate)
+        if need_fp:
+            try:
+                fp = read_fingerprint(url)
+            except ApplianceError as e:
+                raise HTTPException(422, str(e)) from None
+        elif not url.startswith("https://"):
+            fp = ""
+        with ctx.session_factory() as s:
+            all_cfg = setting(s, CONFIG_KEY) or {}
             clash = s.scalar(select(System).where(System.name == body.name))
             if clash is not None and clash.id != sid:
                 raise HTTPException(409, f"A system named {body.name} already exists")
@@ -925,15 +946,17 @@ def build_appliances_router(ctx: Context, guards: Guards) -> APIRouter:
                 sid = sys.id
             else:
                 sys = s.get(System, sid)
+                if sys is None:
+                    raise HTTPException(404, "Connector not found")
                 sys.name, sys.ip = body.name, _split(url)[1]
             all_cfg[str(sid)] = {"kind": body.kind, "url": url, "fingerprint": fp,
                                  **({"account": account} if body.kind in WITH_ACCOUNT else {})}
             put_setting(s, CONFIG_KEY, all_cfg)
+            if body.token is not None:
+                ctx.secrets.set(secret_name(sid), body.token, session=s)
             ctx.audit(s, user, "connector.appliance.saved", f"{KINDS[body.kind]} {url}")
             s.commit()
-        if body.token is not None:
-            ctx.secrets.set(secret_name(sid), body.token)
-        return refresh_appliances(ctx, only=str(sid)).get(str(sid)) | {"system_id": sid, "fingerprint": fp}
+        return (refresh_appliances(ctx, only=str(sid)).get(str(sid)) or {}) | {"system_id": sid, "fingerprint": fp}
 
     @router.post("")
     def create(body: ApplianceIn, found=Depends(guards.require_admin)):

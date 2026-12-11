@@ -22,7 +22,7 @@ def set_report_policy(ctx: Context, policy: dict) -> None:
     merged = {**get_report_policy(ctx), **policy}
     if merged["frequency"] not in FREQUENCIES:
         raise ValueError(f"frequency must be one of {', '.join(FREQUENCIES)}")
-    if not isinstance(merged["weekday"], int) or not 0 <= merged["weekday"] <= 6:
+    if isinstance(merged["weekday"], bool) or not isinstance(merged["weekday"], int) or not 0 <= merged["weekday"] <= 6:
         raise ValueError("weekday must be 0 (Monday) to 6 (Sunday)")
     if merged["paused_until"]:
         date.fromisoformat(merged["paused_until"])   # ValueError bei falschem Format

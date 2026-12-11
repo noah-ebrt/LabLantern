@@ -9,6 +9,7 @@ const handlers = new Set()
 let source = null
 let wantOpen = false
 let everConnected = false
+let retryTimer = null
 
 function dispatch(topics) {
   const all = topics.includes('*')
@@ -42,7 +43,10 @@ function open() {
     // EventSource verbindet sich selbst neu (retry); bei 401 bleibt sie geschlossen
     if (source?.readyState === EventSource.CLOSED) {
       source = null
-      if (wantOpen) setTimeout(() => wantOpen && open(), 5000)
+      if (wantOpen) {
+        clearTimeout(retryTimer)
+        retryTimer = setTimeout(() => wantOpen && open(), 5000)
+      }
     }
   }
 }
@@ -50,6 +54,8 @@ function open() {
 function close() {
   wantOpen = false
   everConnected = false
+  clearTimeout(retryTimer)
+  retryTimer = null
   source?.close()
   source = null
   live.connected = false
@@ -66,7 +72,7 @@ export function stopLive() {
 
 // Ruft `reload` auf, wenn sich eines der Themen ändert. Mehrere Meldungen kurz hintereinander
 // werden zusammengefasst, damit z. B. ein Scan mit vielen Commits nicht jede Ansicht dutzendfach lädt.
-export function onLive(topics, reload, delay = 300) {
+function onLive(topics, reload, delay = 300) {
   let timer = null
   const h = {
     topics,

@@ -39,6 +39,8 @@ TOPICS_BY_TABLE = {
     "scan_jobs": "runs",
     "system_scan_results": "runs",
     "findings": "findings",
+    "snoozes": "findings",
+    "coverage_exclusions": "systems",
     "early_warnings": "findings",
     "passkeys": "settings",
     "health_monitors": "health",
@@ -157,6 +159,10 @@ def install_db_hooks(session_factory: sessionmaker, hub: EventHub) -> None:
         for obj in list(session.new) + list(session.deleted):
             topics |= _topics_for(obj, None)
         for obj in session.dirty:
+            table = getattr(getattr(obj, "__table__", None), "name", None)
+            topic = TOPICS_BY_TABLE.get(table)
+            if topic is not None and topic in topics and table != "systems":
+                continue
             if not session.is_modified(obj):
                 continue
             changed = {a.key for a in inspect(obj).attrs if a.history.has_changes()}

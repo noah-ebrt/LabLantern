@@ -16,11 +16,15 @@ const options = ref(null)
 const error = ref('')
 const refresh = ref(0)
 
-async function load() {
+async function load(withOptions = false) {
   try {
-    const [d, o] = await Promise.all([api.get('/api/health/overview'), api.get('/api/health/options')])
-    data.value = d
-    options.value = o
+    if (withOptions || !options.value) {
+      const [d, o] = await Promise.all([api.get('/api/health/overview'), api.get('/api/health/options')])
+      data.value = d
+      options.value = o
+    } else {
+      data.value = await api.get('/api/health/overview')
+    }
     refresh.value++
     error.value = ''
   } catch (e) {
@@ -30,8 +34,8 @@ async function load() {
 
 // Nur auf Meldung des Servers neu laden, kein Abfragetakt: „health“ bei jedem Zustandswechsel und wenn die
 // Prüfungen stehen bleiben, „health-metrics“ höchstens alle 15 s mit neuen Messwerten (Latenz, Alter)
-useLive(['health', 'health-metrics', 'systems', 'settings'], load)
-onMounted(load)
+useLive(['health', 'health-metrics', 'systems', 'settings'], () => load(false))
+onMounted(() => load(true))
 
 const problems = computed(() => (data.value ? data.value.summary.down + data.value.summary.degraded : null))
 const tabs = computed(() => [
@@ -43,7 +47,7 @@ const tabs = computed(() => [
 <template>
   <div class="health-page">
     <PageHeader title="Health" subtitle="Uptime and response times of your hosts and services – everything under Systems is watched automatically" />
-    <p v-if="error" class="message error">{{ error }}</p>
+    <p v-if="error" class="message error" role="alert">{{ error }}</p>
     <PageTabs v-if="data" :tabs="tabs" label="Health sections">
       <template #status>
         <HealthStatus :data="data" :refresh="refresh" @configure="router.replace({ query: { tab: 'settings' } })" />

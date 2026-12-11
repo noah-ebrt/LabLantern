@@ -121,6 +121,8 @@ def apply_snoozes(s, now: datetime, system_id: int | None = None) -> list[dict]:
             f.status, f.accepted_reason, f.accepted_until = "accepted", sn.reason, sn.until
         elif f.status == "accepted":
             f.status = "open"
+            f.accepted_reason = ""
+            f.accepted_until = None
     return ended
 
 
@@ -170,17 +172,25 @@ def active_exclusions(s, now: datetime) -> dict[str, CoverageExclusion]:
 def transfer_accepted_findings(s) -> int:
     """Einmalig beim Start: Funde aus dem alten "Accept" (ohne Snooze) bekommen einen Snooze für dieses Vorkommen."""
     from .models import utcnow
+    accepted = list(s.scalars(select(Finding).where(Finding.status == "accepted")))
+    if not accepted:
+        return 0
     now = utcnow()
+    by_key: dict[tuple[str, str], list[Snooze]] = {}
+    for sn in s.scalars(select(Snooze).where(Snooze.ended_at.is_(None))):
+        by_key.setdefault((sn.cve_id, sn.component), []).append(sn)
     count = 0
-    for f in s.scalars(select(Finding).where(Finding.status == "accepted")):
-        if any(matches(sn, f) for sn in s.scalars(select(Snooze).where(
-                Snooze.ended_at.is_(None), Snooze.cve_id == f.cve_id, Snooze.component == f.component))):
+    for f in accepted:
+        if any(matches(sn, f) for sn in by_key.get((f.cve_id, f.component), ())):
             continue
         until = f.accepted_until or now
-        s.add(Snooze(scope="occurrence", cve_id=f.cve_id, component=f.component, system_id=f.system_id,
-                     target_key=target_key(f.target), reason=f.accepted_reason or "accepted before snoozes existed",
-                     until=until, created_by="migration", created_at=now, baseline_severity=f.severity,
-                     baseline_kev=f.kev, baseline_has_fix=bool(f.fixed_version)))
-        s.flush()
+        sn = Snooze(scope="occurrence", cve_id=f.cve_id, component=f.component, system_id=f.system_id,
+                    target_key=target_key(f.target), reason=f.accepted_reason or "accepted before snoozes existed",
+                    until=until, created_by="migration", created_at=now, baseline_severity=f.severity,
+                    baseline_kev=f.kev, baseline_has_fix=bool(f.fixed_version))
+        s.add(sn)
+        by_key.setdefault((f.cve_id, f.component), []).append(sn)
         count += 1
+    if count:
+        s.flush()
     return count

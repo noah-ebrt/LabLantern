@@ -100,7 +100,7 @@ class System(Base):
     host_type: Mapped[str] = mapped_column(String, default="linux")
     ip: Mapped[str] = mapped_column(String, default="")
     status: Mapped[str] = mapped_column(String, default="pending")  # pending, active, revoked
-    agent_token_hash: Mapped[str] = mapped_column(String, default="")
+    agent_token_hash: Mapped[str] = mapped_column(String, default="", index=True)
     agent_version: Mapped[str] = mapped_column(String, default="")
     enrolled_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     last_seen: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, default=None)
@@ -164,7 +164,9 @@ class Finding(Base):
     __tablename__ = "findings"
     # Die Tabelle wächst auf >100 000 Zeilen (Grype meldet auch „negligible“); ohne Index wird jede Liste langsam.
     __table_args__ = (Index("ix_findings_status_severity", "status", "severity"),
-                      Index("ix_findings_system_status", "system_id", "status"))
+                      Index("ix_findings_system_status", "system_id", "status"),
+                      Index("ix_findings_cve_id", "cve_id"),
+                      Index("ix_findings_resolved_at", "resolved_at"))
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     scan_run_id: Mapped[int | None] = mapped_column(ForeignKey("scan_runs.id", ondelete="CASCADE"), nullable=True)
@@ -228,6 +230,8 @@ class SystemScanResult(Base):
     """Ergebnis der Paketprüfung je System und Lauf. Ohne Eintrag oder mit `fehler` gilt die Prüfung nicht als ok."""
 
     __tablename__ = "system_scan_results"
+    __table_args__ = (Index("ix_system_scan_results_run_id", "run_id"),
+                      Index("ix_system_scan_results_system_id", "system_id"))
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     run_id: Mapped[int] = mapped_column(ForeignKey("scan_runs.id", ondelete="CASCADE"))
@@ -243,9 +247,11 @@ class SystemScanResult(Base):
 
 class ScanJob(Base):
     __tablename__ = "scan_jobs"
+    __table_args__ = (Index("ix_scan_jobs_status", "status"),
+                      Index("ix_scan_jobs_run_id", "run_id"))
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    target_type: Mapped[str] = mapped_column(String)  # system, canary
+    target_type: Mapped[str] = mapped_column(String)  # full_scan
     target_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     status: Mapped[str] = mapped_column(String, default="pending")  # pending, running, done, failed
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)

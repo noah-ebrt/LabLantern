@@ -37,7 +37,8 @@ def anthropic_web(model_id: str) -> bool:
 def make_client(base_url: str, key: str, factory: Callable[[str], Any] | None = None) -> anthropic.Anthropic:
     if factory:
         return factory(key)
-    return anthropic.Anthropic(api_key=key, base_url=base_url, timeout=120.0, max_retries=2)
+    http_client = anthropic.DefaultHttpxClient(follow_redirects=False)
+    return anthropic.Anthropic(api_key=key, base_url=base_url, timeout=120.0, max_retries=2, http_client=http_client)
 
 
 def _call(client, fn):
@@ -52,6 +53,8 @@ def _call(client, fn):
         raise ClaudeError("Anthropic: rate limit (HTTP 429)") from None
     except anthropic.APIStatusError as e:
         raise ClaudeError(short_error("Anthropic", e.status_code, e.body, getattr(client, "api_key", None))) from None
+    except anthropic.APITimeoutError:
+        raise ClaudeError("Anthropic: request timed out") from None
     except anthropic.APIConnectionError:
         raise ClaudeError("Anthropic: API unreachable") from None
 

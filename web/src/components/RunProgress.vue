@@ -1,20 +1,45 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { useLive } from '../live.js'
 import { parseTime } from '../time.js'
 import { STEPS, percent as pct, stepNumber, stepState } from '../runSteps.js'
 
+const props = defineProps({
+  activeRun: { type: Object, default: null },
+  managed: { type: Boolean, default: false },
+})
 const emit = defineEmits(['done'])
-const run = ref(null)
+const fetched = ref(null)
+const run = computed(() => (props.managed ? props.activeRun : fetched.value))
 const now = ref(Date.now())
 let tick = null
 
 async function refresh() {
-  const was = run.value
-  run.value = (await api.get('/api/overview')).active_run
-  if (was && !run.value) emit('done')
+  if (props.managed) return
+  const was = fetched.value
+  try {
+    fetched.value = (await api.get('/api/overview')).active_run
+    if (was && !fetched.value) emit('done')
+  } catch {
+    /* transient poll error; next live tick retries */
+  }
 }
+
+watch(() => props.activeRun, (cur, prev) => {
+  if (props.managed && prev && !cur) emit('done')
+})
+
+function syncTick(active) {
+  if (active && !tick) {
+    now.value = Date.now()
+    tick = setInterval(() => { now.value = Date.now() }, 1000)
+  } else if (!active && tick) {
+    clearInterval(tick)
+    tick = null
+  }
+}
+watch(run, (r) => syncTick(Boolean(r)), { immediate: true })
 
 // Schritte und Fortschritt kommen aus runSteps.js (dieselbe Logik wie in der Pipeline)
 const stepNo = computed(() => stepNumber(run.value))
@@ -28,10 +53,9 @@ const elapsed = computed(() => (run.value ? since(parseTime(run.value.started_at
 const stepAge = computed(() => (run.value?.progress?.at ? since(run.value.progress.at * 1000) : ''))
 
 onMounted(() => {
-  refresh()
-  tick = setInterval(() => { now.value = Date.now() }, 1000)   // nur die Uhr, keine Serveranfragen
+  if (!props.managed) refresh()
 })
-onBeforeUnmount(() => clearInterval(tick))
+onBeforeUnmount(() => syncTick(false))
 // Fortschritt per Live-Update: Reports der Agenten (systems) und Schritte des Workers (runs)
 useLive(['runs', 'systems'], refresh, 150)
 defineExpose({ refresh })

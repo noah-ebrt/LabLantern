@@ -19,7 +19,7 @@ export const RESEARCH_DAYS = [
   { days: 14, label: 'Every 2 weeks' },
 ]
 export const DEFAULT_PASS_TIMES = ['06:00', '15:00']
-export const MAX_VERIFY_PER_PASS = 3   // Vorgabe; einstellbar als verify_per_pass
+const MAX_VERIFY_PER_PASS = 3   // Vorgabe; einstellbar als verify_per_pass
 export const VERIFY_DEFAULTS = { verify_repeat: 'never', verify_searches: 4, verify_per_pass: 3 }
 export const VERIFY_REPEAT = [
   { id: 'never', label: 'Once per product version (cheapest)',
@@ -47,7 +47,7 @@ export function researchRunsPerMonth(passes, researchDays) {
 export const ASSUMED_NVD_SHARE = 0.1
 
 // Anteil der Prüfungen, der eine KI braucht: full alle, balanced die ohne NVD-Analyse, minimal keine
-export function aiCheckShare(level, nvdShare) {
+function aiCheckShare(level, nvdShare) {
   if (level === 'full') return 1
   if (level === 'balanced') return 1 - (nvdShare ?? ASSUMED_NVD_SHARE)
   return 0

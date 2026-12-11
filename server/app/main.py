@@ -190,6 +190,6 @@ def _serve_spa(app: FastAPI, web_dir: Path) -> None:
         if path == "api" or path.startswith("api/"):
             raise HTTPException(404)
         candidate = (root / path).resolve()
-        if candidate.is_file() and candidate.is_relative_to(root):
+        if candidate.is_relative_to(root) and candidate.is_file():
             return FileResponse(candidate)
         return FileResponse(index)

@@ -22,5 +22,5 @@ ENV LABLANTERN_DATA_DIR=/data LABLANTERN_WEB_DIR=/app/web \
     LABLANTERN_AGENT_RELEASES_DIR=/agent-releases
 EXPOSE 8000 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-  CMD ["python", "-c", "import os,urllib.request as u; port=os.environ.get('LABLANTERN_PORT','8000'); proto='http' if os.environ.get('LABLANTERN_PLAIN_HTTP')=='1' else 'https'; u.urlopen(f'{proto}://localhost:{port}/api/state', timeout=4)"]
+  CMD ["python", "-c", "import os,ssl,urllib.request as u; port=os.environ.get('LABLANTERN_PORT','8000'); plain=os.environ.get('LABLANTERN_PLAIN_HTTP')=='1'; proto='http' if plain else 'https'; ctx=None if plain else ssl._create_unverified_context(); u.urlopen(f'{proto}://localhost:{port}/api/state', timeout=4, context=ctx)"]
 CMD ["python", "-m", "app"]

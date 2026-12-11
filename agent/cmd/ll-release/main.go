@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,19 +34,30 @@ type Plan struct {
 }
 
 func main() {
+	usage := "usage: ll-release init-key <key-file> <pub-file> | plan <src-dir> <releases-dir> | " +
+		"publish <stage-dir> <releases-dir> <key-file> | verify <dir> <pub-file>"
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: ll-release init-key <key-file> <pub-file> | plan <src-dir> <releases-dir> | "+
-			"publish <stage-dir> <releases-dir> <key-file> | verify <dir> <pub-file>")
+		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
+	}
+	needArgs := func(n int) {
+		if len(os.Args) < n {
+			fmt.Fprintln(os.Stderr, usage)
+			os.Exit(2)
+		}
 	}
 	switch os.Args[1] {
 	case "init-key":
+		needArgs(4)
 		initKey(os.Args[2], os.Args[3])
 	case "plan":
+		needArgs(4)
 		plan(os.Args[2], os.Args[3])
 	case "publish":
+		needArgs(5)
 		publish(os.Args[2], os.Args[3], os.Args[4])
 	case "verify":
+		needArgs(4)
 		pub, err := readPub(os.Args[3])
 		must(err)
 		m, err := verify(os.Args[2], pub)
@@ -115,9 +127,7 @@ func publish(stage, releases, keyFile string) {
 	dist := filepath.Join(stage, "dist")
 	names, _ := filepath.Glob(filepath.Join(dist, "lablantern-agent-*"))
 	for _, n := range names {
-		b, err := os.ReadFile(n)
-		must(err)
-		must(os.WriteFile(filepath.Join(tmp, filepath.Base(n)), b, 0o644))
+		must(copyFile(n, filepath.Join(tmp, filepath.Base(n))))
 	}
 	m, err := release.BuildManifest(tmp, p.Version)
 	must(err)
@@ -177,6 +187,23 @@ func readPub(path string) (ed25519.PublicKey, error) {
 		return nil, fmt.Errorf("public key %s is invalid", path)
 	}
 	return pub, nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func writeAtomic(path string, data []byte, mode os.FileMode) error {

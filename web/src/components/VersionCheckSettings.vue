@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { useLive } from '../live.js'
 import { timeAgo } from '../time.js'
@@ -13,11 +13,16 @@ import SettingsFold from './SettingsFold.vue'
 const versions = ref(null)
 const systems = ref([])
 const message = ref(null)
+let reloadTimer = null
 
 async function load() {
-  const [v, s] = await Promise.all([api.get('/api/versions'), api.get('/api/systems')])
-  versions.value = v
-  systems.value = s
+  try {
+    const [v, s] = await Promise.all([api.get('/api/versions'), api.get('/api/systems')])
+    versions.value = v
+    systems.value = s
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 
 const totals = computed(() => {
@@ -40,9 +45,14 @@ const counts = computed(() => {
 })
 
 async function checkNow() {
-  await api.post('/api/versions/refresh')
-  message.value = { kind: 'ok', text: 'Version check started. Results appear here and on each host in a minute or two.' }
-  setTimeout(load, 15000)
+  try {
+    await api.post('/api/versions/refresh')
+    message.value = { kind: 'ok', text: 'Version check started. Results appear here and on each host in a minute or two.' }
+    clearTimeout(reloadTimer)
+    reloadTimer = setTimeout(load, 15000)
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 
 const status = computed(() => {
@@ -55,6 +65,7 @@ const status = computed(() => {
 
 const sysName = (id) => systems.value.find((s) => s.id === Number(id))?.name || `#${id}`
 onMounted(load)
+onBeforeUnmount(() => clearTimeout(reloadTimer))
 useLive(['settings', 'findings'], load, 3000)
 </script>
 
@@ -62,7 +73,7 @@ useLive(['settings', 'findings'], load, 3000)
   <SettingsCard icon="package" title="Version check" subtitle="Finds outdated images and end-of-life releases on every host, every 6 hours" :status="status">
     <SettingsList>
       <SettingsEntry icon="refresh" title="Registry and end-of-life check" class="version-entry"
-                     :meta="[versions?.at ? `Last pass ${timeAgo(new Date(versions.at * 1000).toISOString())}` : 'Not run yet', versions?.at ? counts : '']">
+                     :meta="[versions?.at ? `Last pass ${timeAgo(versions.at)}` : 'Not run yet', versions?.at ? counts : '']">
         <template #actions>
           <button type="button" class="btn-sm" @click="checkNow"><Icon name="refresh" :size="14" />Check now</button>
         </template>

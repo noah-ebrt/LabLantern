@@ -48,10 +48,10 @@ useLive(['runs'], () => loadRuns(true))
       <p class="subtitle">History of all scheduled and manual scan runs</p>
     </div>
     <div>
-      <button class="primary" :disabled="triggering" @click="triggerScan">
+      <button class="primary" :disabled="triggering" @click="triggerScan()">
         {{ triggering ? 'Queuing…' : 'Scan now' }}
       </button>
-      <button @click="loadRuns">Refresh</button>
+      <button @click="loadRuns()">Refresh</button>
     </div>
   </div>
 
@@ -84,7 +84,7 @@ useLive(['runs'], () => loadRuns(true))
               </span>
             </td>
             <td>
-              <span :class="r.canary_status === 'ok' ? 'badge ok' : 'badge danger'">
+              <span :class="r.canary_status === 'ok' ? 'badge ok' : r.canary_status === 'offen' ? 'badge neutral' : 'badge danger'">
                 {{ r.canary_status === 'ok' ? 'Green (passed)' : r.canary_status === 'offen' ? 'pending' : 'Red (failed)' }}
               </span>
             </td>
@@ -103,7 +103,7 @@ useLive(['runs'], () => loadRuns(true))
 
   <div v-else class="card empty">
     No runs recorded yet.
-    <button class="primary" @click="triggerScan">Start first run</button>
+    <button class="primary" @click="triggerScan()">Start first run</button>
   </div>
 
   <RunDetailModal v-if="runDetail" :run-id="runDetail" @close="runDetail = null" />

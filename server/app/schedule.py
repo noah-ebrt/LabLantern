@@ -227,6 +227,14 @@ def _maintenance(ctx: Context) -> None:
     try:
         advance_collecting_runs(ctx)
         expire_stale_jobs(ctx)
+        from sqlalchemy import delete
+        from .models import EnrollmentToken, SessionRow
+        now = ctx.clock()
+        with ctx.session_factory() as s:
+            r1 = s.execute(delete(SessionRow).where(SessionRow.expires_at < now))
+            r2 = s.execute(delete(EnrollmentToken).where(EnrollmentToken.expires_at < now))
+            if r1.rowcount or r2.rowcount:
+                s.commit()
     except Exception:
         log.exception("Maintenance run failed")
 
@@ -252,8 +260,13 @@ def apply_schedule(scheduler: BackgroundScheduler, ctx: Context) -> None:
         scheduler.add_job(_early_warnings, CronTrigger(hour=int(t[:2]), minute=int(t[3:]), timezone=ZoneInfo(get_timezone(ctx))),
                           args=[ctx], id=f"early-warnings-{i}", max_instances=1, coalesce=True, misfire_grace_time=3600)
     from .watchdog import get_config as watchdog_config
-    if scheduler.get_job("watchdog-heartbeat"):
+    hb_job = scheduler.get_job("watchdog-heartbeat")
+    if hb_job:
+        # Preserve an existing near-future startup delay when rescheduling at boot
+        prev_next = hb_job.next_run_time
         scheduler.reschedule_job("watchdog-heartbeat", trigger="interval", minutes=watchdog_config(ctx)["heartbeat_minutes"])
+        if prev_next is not None and prev_next < datetime.now(timezone.utc) + timedelta(seconds=30):
+            hb_job.modify(next_run_time=prev_next)
     hour, minute = map(int, sched["time"].split(":"))
     short = get_short_schedule(ctx)
     if short["enabled"]:
@@ -263,7 +276,7 @@ def apply_schedule(scheduler: BackgroundScheduler, ctx: Context) -> None:
     if not sched["enabled"]:
         return
     scheduler.add_job(run_daily_job, CronTrigger(hour=hour, minute=minute, timezone=ZoneInfo(get_timezone(ctx))),
-                      args=[ctx], id="daily-scan", misfire_grace_time=3600,
+                      args=[ctx], id="daily-scan", max_instances=1, misfire_grace_time=3600,
                       coalesce=True)
 
 

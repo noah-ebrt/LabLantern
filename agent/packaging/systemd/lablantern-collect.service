@@ -17,7 +17,9 @@ ProtectSystem=strict
 ReadWritePaths=/run/lablantern /run/lablantern-out
 ProtectHome=read-only
 PrivateTmp=yes
-PrivateDevices=yes
+# Bare-metal storage inspection (smartctl, zpool) needs /dev block/zfs nodes;
+# writes remain blocked by ProtectSystem=strict and network by PrivateNetwork=yes.
+PrivateDevices=no
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -30,4 +32,4 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SYS_PTRACE

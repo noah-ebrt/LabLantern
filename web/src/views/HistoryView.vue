@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { useLive } from '../live.js'
 import { fmtClock, fmtDay } from '../time.js'
-import { RUN_TRIGGER, runLabel } from '../labels.js'
+import { RUN_TRIGGER, fmtNum as fmt, runLabel } from '../labels.js'
 import LineChart from '../components/LineChart.vue'
 
 // Verlauf (PLAN Abschnitt 7): Funde je Stufe, Zeit bis zur Behebung, Laufdauer, Abdeckung
@@ -12,15 +12,19 @@ const days = ref(90)
 const data = ref(null)
 const loading = ref(true)
 const error = ref('')
+let loadSeq = 0
 
 async function load() {
+  const seq = ++loadSeq
   try {
-    data.value = await api.get(`/api/history?days=${days.value}`)
+    const res = await api.get(`/api/history?days=${days.value}`)
+    if (seq !== loadSeq) return
+    data.value = res
     error.value = ''
   } catch (e) {
-    error.value = e.message
+    if (seq === loadSeq) error.value = e.message
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -88,7 +92,7 @@ useLive(['runs'], load, 3000)
     <section class="card">
       <div class="card-header">
         <h2 class="panel-title">Medium open</h2>
-        <span v-if="latest" class="now"><b>{{ (latest.counts?.mittel ?? 0).toLocaleString('en-GB') }}</b></span>
+        <span v-if="latest" class="now"><b>{{ fmt(latest.counts?.mittel ?? 0) }}</b></span>
       </div>
       <LineChart :points="points" :series="medium" />
     </section>

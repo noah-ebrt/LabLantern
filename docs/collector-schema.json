@@ -51,7 +51,14 @@
         "image_id": {"type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$"},
         "repo_digests": {"type": "array", "maxItems": 50, "items": {"type": "string"},
                          "description": "As in docker inspect; needed for the check for newer images."},
-        "sbom": {"type": "object", "description": "CycloneDX JSON of the image (syft <image> -o cyclonedx-json). Without it the image scan is n/a."}
+        "sbom": {
+          "type": "object",
+          "required": ["bomFormat"],
+          "properties": {
+            "bomFormat": {"const": "CycloneDX"}
+          },
+          "description": "CycloneDX JSON of the image (syft <image> -o cyclonedx-json). Without it the image scan is n/a."
+        }
       }
     }
   }

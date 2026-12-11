@@ -20,7 +20,7 @@ import (
 	"lablantern/agent/internal/config" // this repo (module name from go.mod + folder)
 )
 
-func Code(caFingerprint, secret string) string { … }  // Capital letter = exported (public)
+func Code(caFingerprint, secret, nonce string) string { … }  // Capital letter = exported (public)
 func ask(ifi *net.Interface, …) []string { … }        // lower case = private to the package
 ```
 
@@ -126,8 +126,8 @@ defer resp.Body.Close()   // runs when the surrounding function returns, whateve
 ### Swappable functions for tests
 
 ```go
-var imageSBOM = images.SyftSBOM      // main.go
-var restartDaemon = func() bool { … }
+var imageSBOM = images.SyftSBOM      // main_unix.go
+var startDaemon = func() (string, error) { … }
 ```
 
 A package-level variable that holds a function is how this repo does dependency injection: tests assign a

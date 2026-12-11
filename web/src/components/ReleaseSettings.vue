@@ -14,7 +14,11 @@ const message = ref(null)
 const busy = ref(false)
 
 async function load() {
-  state.value = await api.get('/api/settings/releases')
+  try {
+    state.value = await api.get('/api/settings/releases')
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 
 async function checkNow() {

@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from .context import Context
 from .models import Setting, System
+from .util import atomic_write_bytes
 
 log = logging.getLogger("lablantern.archive")
 
@@ -30,11 +31,7 @@ def _put_blob(root: Path, data: bytes) -> str:
     digest = hashlib.sha256(data).hexdigest()
     path = root / "blobs" / digest[:2] / f"{digest}.gz"
     if not path.is_file():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        with gzip.open(tmp, "wb", compresslevel=6) as f:
-            f.write(data)
-        os.replace(tmp, path)
+        atomic_write_bytes(path, gzip.compress(data, compresslevel=6))
     return digest
 
 

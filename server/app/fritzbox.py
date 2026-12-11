@@ -46,7 +46,9 @@ def tr064_url(url: str) -> str:
 def _soap(opener, base: str, action: str, args: dict | None = None, *, service: str = SERVICE, control: str = CONTROL,
           timeout: float = 10) -> dict[str, str]:
     """Ein TR-064-Aufruf; liefert die Ausgabefelder (NewExternalPort …) als Text."""
-    inner = "".join(f"<{k}>{v}</{k}>" for k, v in (args or {}).items())
+    from xml.sax.saxutils import escape as xml_escape
+
+    inner = "".join(f"<{k}>{xml_escape(str(v))}</{k}>" for k, v in (args or {}).items())
     body = ('<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
             's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
             f'<u:{action} xmlns:u="{service}">{inner}</u:{action}></s:Body></s:Envelope>')
@@ -61,6 +63,8 @@ def _soap(opener, base: str, action: str, args: dict | None = None, *, service: 
         raise FritzError(f"FRITZ!Box answered HTTP {e.code} on {action}") from None
     except (urllib.error.URLError, OSError) as e:
         raise FritzError(f"FRITZ!Box unreachable ({getattr(e, 'reason', e)})") from None
+    if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
+        raise FritzError(f"FRITZ!Box sent disallowed XML constructs on {action}")
     try:
         root = ElementTree.fromstring(raw)
     except ElementTree.ParseError:
@@ -169,12 +173,11 @@ def build_fritzbox_router(ctx: Context, guards: Guards) -> APIRouter:
             raise HTTPException(422, "URL must look like http://192.168.178.1:49000")
         with ctx.session_factory() as s:
             old = (setting(s, FRITZ_CONFIG) or {}).get("url")
-        if body.password is None and (
-                err := kept_secret_error(ctx.secrets, FRITZ_SECRET, old, tr064_url(url), "password")):
-            raise HTTPException(422, err)
-        if body.password is not None:
-            ctx.secrets.set(FRITZ_SECRET, body.password)
-        with ctx.session_factory() as s:
+            if body.password is None and (
+                    err := kept_secret_error(ctx.secrets, FRITZ_SECRET, old, tr064_url(url), "password")):
+                raise HTTPException(422, err)
+            if body.password is not None:
+                ctx.secrets.set(FRITZ_SECRET, body.password, session=s)
             put_setting(s, FRITZ_CONFIG, {"url": tr064_url(url), "user": body.user.strip()})
             ctx.audit(s, found[0].username, "connector.fritzbox.saved", url)
             s.commit()
@@ -182,8 +185,8 @@ def build_fritzbox_router(ctx: Context, guards: Guards) -> APIRouter:
 
     @router.delete("/fritzbox")
     def remove(found=Depends(guards.require_admin)):
-        ctx.secrets.delete(FRITZ_SECRET)
         with ctx.session_factory() as s:
+            ctx.secrets.delete(FRITZ_SECRET, session=s)
             for key in (FRITZ_CONFIG, FRITZ_STATE):
                 put_setting(s, key, None)
             ctx.audit(s, found[0].username, "connector.fritzbox.removed", "")

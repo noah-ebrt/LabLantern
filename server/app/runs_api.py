@@ -61,7 +61,8 @@ def fixable_now():
     image_update = tuple_(Finding.system_id, Finding.target).in_(
         select(update.system_id, update.target).where(update.cve_id.in_(("LL-IMAGE-OUTDATED", "LL-IMAGE-NEWER")),
                                                       update.status != "resolved"))
-    return ((Finding.fixed_version != "") & Finding.source.in_(("grype", "osv", "both"))
+    from .coverage import SCANNER_SOURCES
+    return ((Finding.fixed_version != "") & Finding.source.in_(SCANNER_SOURCES)
             & ((Finding.target == "host") | image_update))
 
 
@@ -116,7 +117,8 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
                 stmt = stmt.where(Finding.system_id == self.system_id)
             if self.target:
                 stmt = stmt.where(Finding.target == self.target)
-            groups = {"scanner": ("grype", "osv", "both"), "products": ("registry", "eol"),
+            from .coverage import SCANNER_SOURCES
+            groups = {"scanner": SCANNER_SOURCES, "products": ("registry", "eol"),
                       "appliances": ("truenas", "homeassistant", "proxmox", "synology", "opnsense")}
             if self.source:
                 stmt = stmt.where(Finding.source.in_(groups.get(self.source, (self.source,))))
@@ -129,9 +131,10 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
             if self.fixable is not None:
                 stmt = stmt.where(fixable_now() if self.fixable else ~fixable_now())
             if self.q and self.q.strip():
-                like = f"%{self.q.strip()}%"
-                stmt = stmt.where(Finding.cve_id.ilike(like) | Finding.component.ilike(like)
-                                  | Finding.target.ilike(like) | System.name.ilike(like))
+                escaped = self.q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                like = f"%{escaped}%"
+                stmt = stmt.where(Finding.cve_id.ilike(like, escape="\\") | Finding.component.ilike(like, escape="\\")
+                                  | Finding.target.ilike(like, escape="\\") | System.name.ilike(like, escape="\\"))
             return stmt
 
     def _base(flt: FindingFilters):

@@ -14,13 +14,15 @@ const props = defineProps({
 const emit = defineEmits(['saved', 'cancel'])
 
 const auto = computed(() => !!props.monitor?.auto)
+let nextKey = 1
+const withKey = (c) => ({ ...c, _key: nextKey++ })
 const form = reactive({
   name: props.monitor?.name || '',
   host: props.monitor?.host || '',
   slug: props.monitor?.slug || '',
   critical: props.monitor?.critical ?? true,
   paused: props.monitor?.paused ?? false,
-  checks: (props.monitor?.checks || [newCheck('ping')]).map((c) => ({
+  checks: (props.monitor?.checks || [newCheck('ping')]).map((c) => withKey({
     id: c.id, kind: c.kind, params: { ...KINDS[c.kind]?.defaults, ...c.params }, interval_s: c.interval_s ?? 30,
     retry_s: c.retry_s ?? 10, timeout_s: c.timeout_s ?? 5, fails_degraded: c.fails_degraded ?? 2, fails_down: c.fails_down ?? 4,
     paused: c.paused ?? false, auth: null, has_auth: c.has_auth, heartbeat: c.heartbeat,
@@ -34,11 +36,12 @@ const tests = reactive({})
 const beatTokens = ref(null)
 
 function add(kind, params = {}) {
-  form.checks.push(newCheck(kind, params))
+  form.checks.push(withKey(newCheck(kind, params)))
   addKind.value = ''
 }
 function remove(i) {
-  form.checks.splice(i, 1)
+  const [removed] = form.checks.splice(i, 1)
+  if (removed) delete tests[removed._key]
 }
 // Eingefügte URL (http://drucker.lan:8080/index.html) gleich in die Felder zerlegen; der Server macht dasselbe
 function splitUrl(value) {
@@ -78,12 +81,13 @@ function payload() {
 }
 
 async function test(c, i) {
-  tests[i] = { busy: true }
+  const k = c._key
+  tests[k] = { busy: true }
   try {
     const r = await api.post('/api/health/test', { host: form.host.trim(), check: payload().checks[i] })
-    tests[i] = r
+    tests[k] = r
   } catch (e) {
-    tests[i] = { ok: false, error: e.message }
+    tests[k] = { ok: false, error: e.message }
   }
 }
 
@@ -134,14 +138,14 @@ const beatUrl = (t) => `${window.location.origin}/api/health/beat/${t}`
 
       <h3>Checks</h3>
       <ol class="checks">
-        <li v-for="(c, i) in form.checks" :key="c.id ?? `new-${i}`" class="check">
+        <li v-for="(c, i) in form.checks" :key="c._key" class="check">
           <header>
             <div>
               <strong>{{ KINDS[c.kind].label }}</strong>
               <span class="hint">{{ KINDS[c.kind].hint }}</span>
             </div>
             <div class="check-actions">
-              <button v-if="!['agent', 'heartbeat'].includes(c.kind)" type="button" class="btn-sm" :disabled="tests[i]?.busy" @click="test(c, i)">
+              <button v-if="!['agent', 'heartbeat'].includes(c.kind)" type="button" class="btn-sm" :disabled="tests[c._key]?.busy" @click="test(c, i)">
                 <Icon name="play" :size="13" />Test
               </button>
               <button v-if="c.kind !== 'agent'" type="button" class="btn-sm btn-delete" :aria-label="`Remove ${KINDS[c.kind].label}`" @click="remove(i)"><Icon name="trash" :size="13" /></button>
@@ -192,10 +196,10 @@ const beatUrl = (t) => `${window.location.origin}/api/health/beat/${t}`
             <span class="toggle-row"><ToggleSwitch v-model="c.paused" label="Pause this check" /><span aria-hidden="true">Pause this check</span></span>
           </details>
 
-          <p v-if="tests[i] && !tests[i].busy" :class="['test', tests[i].ok ? (tests[i].warn ? 'warning' : 'ok') : 'error']" role="status">
-            <Icon :name="tests[i].ok ? 'check' : 'x'" :size="14" />
-            <span v-if="tests[i].ok">Reachable · {{ fmtMs(tests[i].latency_ms) }}<template v-if="tests[i].warn"> · {{ tests[i].warn }}</template></span>
-            <span v-else>{{ tests[i].inconclusive ? 'Not decidable: ' : 'Failed: ' }}{{ tests[i].error }}</span>
+          <p v-if="tests[c._key] && !tests[c._key].busy" :class="['test', tests[c._key].ok ? (tests[c._key].warn ? 'warning' : 'ok') : 'error']" role="status">
+            <Icon :name="tests[c._key].ok ? 'check' : 'x'" :size="14" />
+            <span v-if="tests[c._key].ok">Reachable · {{ fmtMs(tests[c._key].latency_ms) }}<template v-if="tests[c._key].warn"> · {{ tests[c._key].warn }}</template></span>
+            <span v-else>{{ tests[c._key].inconclusive ? 'Not decidable: ' : 'Failed: ' }}{{ tests[c._key].error }}</span>
           </p>
         </li>
       </ol>

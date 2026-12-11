@@ -10,7 +10,7 @@ import StorageView from './StorageView.vue'
 
 // Was ein Connector zuletzt gelesen hat (TrueNAS, Home Assistant, Proxmox, Synology, OPNsense), auch das, was keinen Fund ergibt
 const props = defineProps({ systemId: { type: Number, required: true } })
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'changed'])
 
 const system = ref(null)
 const error = ref('')
@@ -33,8 +33,10 @@ async function readNow() {
   try {
     const r = await api.post(`/api/settings/appliances/${props.systemId}/test`)
     if (r.ok) readNotice.value = `Read, ${r.findings} open update(s) or alert(s).`
+    else readFailed.value = r.error || 'Could not read device.'
     system.value = await api.get(`/api/systems/${props.systemId}`)
     readCount.value++
+    emit('changed')
   } catch (e) {
     readFailed.value = e.message
   } finally {

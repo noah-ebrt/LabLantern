@@ -39,7 +39,7 @@ with root rights have no network and treat everything the daemon gives them as u
 | Role | Sub-command | User | Network | What it may do |
 |---|---|---|---|---|
 | Daemon | `daemon` | `lablantern` | yes (IPv4/6 only) | write only `/run/lablantern`, read `/etc/lablantern` (group) |
-| Collector | `collect-job` | root (only `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE`) | **no** (`PrivateNetwork`, only `AF_UNIX`) | read the system and the Docker socket (since 0.22 also hardware, CPU flaws, the last SSH login from the journal and, where installed, `fwupdmgr get-updates` over D-Bus); write `/run/lablantern-out` |
+| Collector | `collect-job` | root (only `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE`, `CAP_SYS_RAWIO`, `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`) | **no** (`PrivateNetwork`, only `AF_UNIX`) | read the system, bare-metal storage devices and the Docker socket (since 0.22 also hardware, CPU flaws, the last SSH login from the journal and, where installed, `fwupdmgr get-updates` over D-Bus); write `/run/lablantern-out` |
 | Action handler | `action-job` | root (full) | **no** | reboot, `dpkg`/`rpm`, write `/etc/lablantern/passkeys.json`, `/var/lib/lablantern-action` |
 | Admin CLI | `setup`, `enroll`, `scan` | root (run by hand) | yes | write the configuration |
 
@@ -50,7 +50,7 @@ with root rights have no network and treat everything the daemon gives them as u
 | `/etc/lablantern/agent.json` | root:lablantern 0640 | `setup`/`enroll` | server URL, agent token, CA fingerprint, CA file path, system ID, optional `passkeys_sha256` |
 | `/etc/lablantern/ca.pem` | 0644 | `setup`/`enroll` | pinned root certificate of the master |
 | `/etc/lablantern/passkeys.json` | root 0644 | action handler | trusted passkey list (signed envelope) |
-| `/run/lablantern/` | LabLantern 0750 | daemon | `collect.request`, `action.request`, `update/` (staged update files) |
+| `/run/lablantern/` | lablantern 0750 | daemon | `collect.request`, `action.request`, `update/` (staged update files) |
 | `/run/lablantern-out/` | root:lablantern 0750 | collector, action handler | `result.json`, `sbom-N.json`, `action-result.json` |
 | `/var/lib/lablantern-action/` | root 0700 | action handler | `nonces.json` (replay protection), `last-reboot` |
 
@@ -246,8 +246,8 @@ and **Report now** on a host to see data from the new version.
 
 | Setting | agentd | collect | action |
 |---|---|---|---|
-| User | LabLantern | root | root |
-| Capabilities | none | `DAC_READ_SEARCH`, `DAC_OVERRIDE` | all |
+| User | lablantern | root | root |
+| Capabilities | none | `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `SYS_RAWIO`, `SYS_ADMIN`, `SYS_PTRACE` | all |
 | Network | AF_INET/6 | none (`PrivateNetwork`) | none (`PrivateNetwork`) |
 | File system | `ProtectSystem=strict`, writes `/run/lablantern` | `strict`, writes `/run/lablantern*` | writable (dpkg needs it) |
 | `NoNewPrivileges`, `PrivateTmp`, `Protect*`, `SystemCallFilter` | yes | yes | most |

@@ -90,9 +90,14 @@ def build_config_router(ctx: Context, guards: Guards, routers: list[APIRouter]) 
         return [{"name": c["name"], "url": None, "enabled": c["enabled"], "events": c["events"]} for c in load_channels(ctx)]
 
     def read_appliances(s):
-        return [{"system_id": int(sid), "kind": c["kind"], "name": s.get(System, int(sid)).name, "url": c["url"],
-                 **({"account": c["account"]} if "account" in c else {}), "token": None}
-                for sid, c in _configs(s).items()]
+        out = []
+        for sid, c in _configs(s).items():
+            sys = s.get(System, int(sid))
+            if sys is None:
+                continue
+            out.append({"system_id": int(sid), "kind": c["kind"], "name": sys.name, "url": c["url"],
+                        **({"account": c["account"]} if "account" in c else {}), "token": None})
+        return out
 
     # --- Schreiben, wo ein Abschnitt mehr als einen Endpunkt braucht ---
     def write_claude(found, value, current):
@@ -117,7 +122,7 @@ def build_config_router(ctx: Context, guards: Guards, routers: list[APIRouter]) 
         if value is None:
             call(found, "DELETE", "/settings/npm")
         else:
-            if value.get("password") is None and current is None and not ctx.secrets.get(NPM_SECRET):
+            if value.get("password") is None and current is None and not ctx.secrets.meta(NPM_SECRET)["set"]:
                 raise SectionError("password required")
             call(found, "PUT", "/settings/npm", value)
 
@@ -125,7 +130,7 @@ def build_config_router(ctx: Context, guards: Guards, routers: list[APIRouter]) 
         if value is None:
             call(found, "DELETE", "/settings/fritzbox")
         else:
-            if value.get("password") is None and current is None and not ctx.secrets.get(FRITZ_SECRET):
+            if value.get("password") is None and current is None and not ctx.secrets.meta(FRITZ_SECRET)["set"]:
                 raise SectionError("password required")
             call(found, "PUT", "/settings/fritzbox", value)
 

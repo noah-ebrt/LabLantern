@@ -55,7 +55,8 @@ build.
 
 ```bash
 docker compose up -d --build
-docker compose ps -a                      # proxy, server, worker, announce; agent-* have exited (0)
+docker compose rm -f agent-key agent-build agent-sign
+docker compose ps -a                      # proxy, server, worker, announce
 docker compose logs server | grep "Setup token"
 ```
 
@@ -96,6 +97,7 @@ Agents do not need this. The setup command contains the CA fingerprint, and the 
 cd lablantern && git pull
 cd deploy
 docker compose up -d --build --force-recreate
+docker compose rm -f agent-key agent-build agent-sign
 ```
 
 Not while a scan runs (default 03:00, or the overview shows it): recreating the worker aborts the run. The same

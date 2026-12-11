@@ -316,14 +316,19 @@ def merge_sources(grype: list[dict[str, Any]], osv: list[dict[str, Any]]) -> lis
     """Funde beider Quellen zusammenführen: gleiche CVE in gleichem Paket = `both` (KEV/EPSS von Grype),
     Funde nur einer Quelle bleiben mit ihrer Quelle stehen (markiert, nie verworfen)."""
     out = [dict(f) for f in grype]
-    index = {(f["cve_id"], f["component"], f["installed_version"]): f for f in out}
+    index: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for f in out:
+        index.setdefault((f["cve_id"], f["component"], f["installed_version"]), []).append(f)
     for f in osv:
         key = (f["cve_id"], f["component"], f["installed_version"])
-        if key in index:
-            index[key]["source"] = "both"
-            if not index[key].get("fixed_version") and f.get("fixed_version"):
-                index[key]["fixed_version"], index[key]["has_fix"] = f["fixed_version"], True
+        matches = index.get(key)
+        if matches:
+            for item in matches:
+                item["source"] = "both"
+                if not item.get("fixed_version") and f.get("fixed_version"):
+                    item["fixed_version"], item["has_fix"] = f["fixed_version"], True
         else:
-            index[key] = dict(f)
-            out.append(index[key])
+            copied = dict(f)
+            index[key] = [copied]
+            out.append(copied)
     return out

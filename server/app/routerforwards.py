@@ -219,25 +219,27 @@ def build_routerforwards_router(ctx: Context, guards: Guards) -> APIRouter:
                     err := kept_secret_error(ctx.secrets, router.secret_key, old.get("url"), url, "secret")):
                 raise HTTPException(422, err)
             fp = old.get("fingerprint", "")
-            if not fp or old.get("url") != url or body.trust_certificate:
-                try:
-                    fp = read_fingerprint(url)
-                except ApplianceError as e:
-                    raise HTTPException(422, str(e)) from None
-            cfg = {"url": url, "fingerprint": fp}
-            cfg.update({"key": body.key.strip()} if kind == "opnsense" else {"site": body.site})
+            need_fp = not fp or old.get("url") != url or body.trust_certificate
+        if need_fp:
+            try:
+                fp = read_fingerprint(url)
+            except ApplianceError as e:
+                raise HTTPException(422, str(e)) from None
+        cfg = {"url": url, "fingerprint": fp}
+        cfg.update({"key": body.key.strip()} if kind == "opnsense" else {"site": body.site})
+        with ctx.session_factory() as s:
             put_setting(s, router.config_key, cfg)
+            if body.secret is not None:
+                ctx.secrets.set(router.secret_key, body.secret, session=s)
             ctx.audit(s, found[0].username, f"connector.{kind}.saved", url)
             s.commit()
-        if body.secret is not None:
-            ctx.secrets.set(router.secret_key, body.secret)
         return {"ok": True, "fingerprint": fp}
 
     @api.delete("/{kind}")
     def remove(kind: str, found=Depends(guards.require_admin)):
         router = known(kind)
-        ctx.secrets.delete(router.secret_key)
         with ctx.session_factory() as s:
+            ctx.secrets.delete(router.secret_key, session=s)
             for key in (router.config_key, router.state_key):
                 put_setting(s, key, None)
             ctx.audit(s, found[0].username, f"connector.{kind}.removed", "")

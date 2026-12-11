@@ -74,7 +74,7 @@ async function doLogout() {
         <span class="avatar">{{ (session.username || '?').slice(0, 1).toUpperCase() }}</span>
         <div class="user-meta">
           <span class="user-name">{{ session.username }}</span>
-          <span class="user-role">Administrator</span>
+          <span class="user-role">{{ session.role === 'admin' || !session.role ? 'Administrator' : session.role }}</span>
         </div>
         <button class="icon-btn" title="Sign out" aria-label="Sign out" @click="doLogout"><Icon name="logout" :size="15" /></button>
       </div>
@@ -199,7 +199,7 @@ main { padding: 2rem; width: 100%; max-width: 1680px; margin: 0 auto; }
   .nav-open .scrim { display: block; position: fixed; inset: 0; z-index: 30; background: rgb(5 6 8 / 0.6); }
   .menu-btn { display: inline-flex; }
   .topbar-inner { padding: 0 1rem; gap: 0.5rem; }
-  .crumbs > span, .crumbs > svg, kbd { display: none; }
+  kbd { display: none; }
   main { padding: 1.25rem 1rem; }
 }
 @media (max-width: 560px) {

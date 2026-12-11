@@ -3,14 +3,17 @@ geladen und im Datenverzeichnis zwischengespeichert. Images werden über die Doc
 (pkg:docker/library/mariadb -> mariadb), Betriebssysteme über die os-release-ID."""
 import json
 import logging
-import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+from .util import atomic_write_bytes
+
 log = logging.getLogger("lablantern.eol")
+_load_lock = threading.Lock()
 
 URL = "https://endoflife.date/api/v1/products/full"
 REFRESH_HOURS = 24
@@ -73,23 +76,21 @@ def load(cache_dir: Path, fetch=_fetch, now: float | None = None) -> tuple[EolDb
     """(Datenbank, Fehler). Frisch laden, wenn der Cache älter als 24 h ist; fällt das aus, gilt der Cache bis 7 Tage."""
     now = now or time.time()
     path = cache_dir / "products.json"
-    age = now - path.stat().st_mtime if path.is_file() else None
-    error = ""
-    if age is None or age > REFRESH_HOURS * 3600:
+    with _load_lock:
+        age = now - path.stat().st_mtime if path.is_file() else None
+        error = ""
+        if age is None or age > REFRESH_HOURS * 3600:
+            try:
+                data = fetch()
+                products = json.loads(data)["result"]
+                atomic_write_bytes(path, data)
+                return EolDb(products), ""
+            except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as e:
+                error = f"endoflife.date not reachable ({type(e).__name__})"
+                log.warning("EOL data: %s", error)
+        if age is None or age > MAX_CACHE_DAYS * 86400:
+            return None, error or "no EOL data"
         try:
-            data = fetch()
-            products = json.loads(data)["result"]
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, path)
-            return EolDb(products), ""
-        except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as e:
-            error = f"endoflife.date not reachable ({type(e).__name__})"
-            log.warning("EOL data: %s", error)
-    if age is None or age > MAX_CACHE_DAYS * 86400:
-        return None, error or "no EOL data"
-    try:
-        return EolDb(json.loads(path.read_bytes())["result"]), ""
-    except (OSError, ValueError, KeyError) as e:
-        return None, f"EOL cache unreadable ({type(e).__name__})"
+            return EolDb(json.loads(path.read_bytes())["result"]), ""
+        except (OSError, ValueError, KeyError) as e:
+            return None, f"EOL cache unreadable ({type(e).__name__})"

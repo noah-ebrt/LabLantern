@@ -2,16 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"lablantern/agent/internal/actions"
@@ -32,6 +36,21 @@ var waitTimeout, waitInterval = 20 * time.Minute, 2 * time.Second
 
 // restartRequested: Der Daemon soll sich beenden, damit der Dienstmanager die neue Version startet (Windows).
 var restartRequested bool
+
+// daemonStop cancels runDaemon cleanly on Windows service stop/shutdown.
+var (
+	daemonStopMu     sync.Mutex
+	daemonStopCancel context.CancelFunc
+)
+
+func stopDaemon() {
+	daemonStopMu.Lock()
+	cancel := daemonStopCancel
+	daemonStopMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
 
 func main() {
 	if code, ok := serviceMain(); ok {
@@ -225,6 +244,7 @@ func runEnroll(args []string, stdout, stderr io.Writer) int {
 	fp := fs.String("ca-fingerprint", "", "SHA-256 fingerprint of the server CA (from the web UI)")
 	configPath := fs.String("config", "", "path of the configuration file")
 	hostName := fs.String("hostname", "", "hostname (default: system hostname)")
+	force := fs.Bool("force", false, "enroll again although this host is already set up")
 	trustPin := fs.String("passkeys-sha256", "", "SHA-256 of the master's passkey list (from the web UI); only that list is trusted first")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -259,6 +279,10 @@ func runEnroll(args []string, stdout, stderr io.Writer) int {
 	target := *configPath
 	if target == "" {
 		target = config.DefaultConfigPath()
+	}
+	if _, err := os.Stat(target); err == nil && !*force {
+		fmt.Fprintf(stderr, "This host is already set up (%s). Use --force to enroll it again.\n", target)
+		return 1
 	}
 
 	caPEM, err := client.FetchAndVerifyCA(*serverURL, *fp)
@@ -455,6 +479,61 @@ func deliver(cl *client.Client, src source, stdout, stderr io.Writer) int {
 	return 0
 }
 
+type clientCache struct {
+	path  string
+	mtime time.Time
+	caMod time.Time
+	cl    *client.Client
+}
+
+func (c *clientCache) get(configPath string, stderr io.Writer) *client.Client {
+	fi, err := os.Stat(configPath)
+	if err != nil {
+		if c.cl != nil {
+			c.cl.CloseIdleConnections()
+			c.cl = nil
+		}
+		fmt.Fprintf(stderr, "Error: cannot read configuration (%s): %v\n", configPath, err)
+		return nil
+	}
+	caFi, _ := os.Stat(config.CAFilePath(configPath))
+	var caMod time.Time
+	if caFi != nil {
+		caMod = caFi.ModTime()
+	}
+	if c.cl != nil && c.path == configPath && c.mtime.Equal(fi.ModTime()) && c.caMod.Equal(caMod) {
+		return c.cl
+	}
+	if c.cl != nil {
+		c.cl.CloseIdleConnections()
+		c.cl = nil
+	}
+	cl, _ := loadClient(configPath, stderr)
+	if cl == nil {
+		return nil
+	}
+	c.path, c.mtime, c.caMod, c.cl = configPath, fi.ModTime(), caMod, cl
+	return cl
+}
+
+func (c *clientCache) close() {
+	if c.cl != nil {
+		c.cl.CloseIdleConnections()
+		c.cl = nil
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // runDaemon läuft als Benutzer lablantern: hält per Long-Poll eine ausgehende Verbindung zum Master,
 // meldet, wenn ein Report fällig ist, und führt Befehle aus der festen Liste aus. Daten erhebt der
 // Sammler (root, ohne Netz). Nach dem Start meldet er sofort, damit ein Update gleich sichtbar ist.
@@ -465,37 +544,68 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	daemonStopMu.Lock()
+	daemonStopCancel = cancel
+	daemonStopMu.Unlock()
+	defer func() {
+		daemonStopMu.Lock()
+		daemonStopCancel = nil
+		daemonStopMu.Unlock()
+	}()
+
+	var cache clientCache
+	defer cache.close()
 	force := true
-	watch := pkgWatch{seen: pkgStamp(pkgDBs)}
+	watch := pkgWatch{}
+	if runtime.GOOS != "windows" {
+		watch.seen = pkgStamp(pkgDBs)
+	}
 	for {
+		if ctx.Err() != nil {
+			return 0
+		}
 		if _, err := os.Stat(*configPath); err != nil {
-			time.Sleep(30 * time.Second) // noch nicht eingerichtet
+			if !sleepContext(ctx, 30*time.Second) { // noch nicht eingerichtet
+				return 0
+			}
 			continue
 		}
-		if watch.changed(time.Now()) {
+		if runtime.GOOS != "windows" && watch.changed(time.Now()) {
 			force = true // Pakete installiert, aktualisiert oder entfernt: gleich melden statt erst zur vollen Stunde
 		}
-		ok := daemonStep(*configPath, jobs.Default(), force, longPollWait, stdout, stderr)
+		cl := cache.get(*configPath, stderr)
+		ok := cl != nil && daemonStepWithClient(cl, jobs.Default(), force, longPollWait, stdout, stderr)
 		if restartRequested {
 			fmt.Fprintln(stdout, "New version installed; stopping so that the service starts it.")
 			return 3
+		}
+		if ctx.Err() != nil {
+			return 0
 		}
 		if ok {
 			force = false
 		} else if authRejected {
 			// gelöscht oder widerrufen: selten nachfragen, bis jemand neu paart oder das Paket entfernt
 			fmt.Fprintln(stderr, "The master no longer accepts this agent (deleted or revoked). Retrying in 15 minutes; pair again with 'lablantern-agent setup --force' or remove the package.")
-			time.Sleep(rejectedDelay)
+			if !sleepContext(ctx, rejectedDelay) {
+				return 0
+			}
 		} else {
-			time.Sleep(retryDelay)
+			if !sleepContext(ctx, retryDelay) {
+				return 0
+			}
 		}
 	}
 }
 
-// pkgDBs: Paketdatenbanken von dpkg, rpm, apk und pacman. Ändert sich eine, hat sich der Paketstand geändert.
+// pkgDBs: Paketdatenbanken von dpkg und rpm. Ändert sich eine, hat sich der Paketstand geändert.
 // pkgSettle: so lange muss sie ruhig sein, bevor gemeldet wird (apt schreibt sie in einem Lauf mehrfach).
 var pkgDBs = []string{"/var/lib/dpkg/status", "/var/lib/rpm/rpmdb.sqlite", "/usr/lib/sysimage/rpm/rpmdb.sqlite",
-	"/var/lib/rpm/Packages", "/lib/apk/db/installed", "/var/lib/pacman/local"}
+	"/var/lib/rpm/Packages"}
 var pkgSettle = 20 * time.Second
 
 // pkgStamp: jüngste Änderungszeit der vorhandenen Paketdatenbanken (Nullzeit, wenn keine da ist).
@@ -544,6 +654,12 @@ func daemonStep(configPath string, p jobs.Paths, force bool, wait int, stdout, s
 	if cl == nil {
 		return false
 	}
+	defer cl.CloseIdleConnections()
+	return daemonStepWithClient(cl, p, force, wait, stdout, stderr)
+}
+
+func daemonStepWithClient(cl *client.Client, p jobs.Paths, force bool, wait int, stdout, stderr io.Writer) bool {
+	authRejected = false
 	defer func() { authRejected = cl.Rejected() }()
 	if force && deliver(cl, daemonSource(p), stdout, stderr) != 0 {
 		return false
@@ -679,7 +795,7 @@ func stageUpdate(cl *client.Client) error {
 
 // runActionJob läuft als root ohne Netz (lablantern-action.service).
 func runActionJob(stderr io.Writer) int {
-	cfg, err := config.LoadConfig("/etc/lablantern/agent.json")
+	cfg, err := config.LoadConfig(config.SystemConfigPath())
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
@@ -700,7 +816,14 @@ func runCollectJob(stderr io.Writer, env collector.Env, p jobs.Paths) int {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
-	if err := p.Execute(req, func() *collector.HostReport { return collector.Collect(env, AgentVersion) }, imageSBOM); err != nil {
+	collectFn := func() *collector.HostReport { return collector.Collect(env, AgentVersion) }
+	if len(req.SBOMImages) > 0 {
+		// SBOM-only requests only need fresh container ownership verification, not full package/SMART/hardware scans.
+		collectFn = func() *collector.HostReport {
+			return &collector.HostReport{Containers: collector.CollectContainers(env)}
+		}
+	}
+	if err := p.Execute(req, collectFn, imageSBOM); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}

@@ -14,9 +14,17 @@ const message = ref(null)
 const busy = ref(false)
 
 async function load() {
-  text.value = JSON.stringify(await api.get('/api/settings/config'), null, 2)
-  loaded.value = true
-  results.value = null
+  busy.value = true
+  message.value = null
+  try {
+    text.value = JSON.stringify(await api.get('/api/settings/config'), null, 2)
+    loaded.value = true
+    results.value = null
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  } finally {
+    busy.value = false
+  }
 }
 
 const parseError = computed(() => {

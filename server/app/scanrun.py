@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import shutil
+import threading
 from datetime import datetime, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -23,8 +24,10 @@ from .report import MAX_LISTED_FINDINGS, format_run_report, run_level
 from .reportpolicy import ALERT_LEVELS, get_report_policy, report_decision, set_report_policy
 from .rules import classify_severity
 from .snooze import apply_snoozes, ended_since, snoozed_summary
+from .util import format_image_ref
 
 log = logging.getLogger("lablantern.scanrun")
+_scan_lock = threading.Lock()
 
 JOB_TIMEOUT = 75 * 60          # Grype und OSV über alle SBOMs; OSV lädt allein ~5 min seine Datenbank
 COLLECT_TIMEOUT = 10 * 60      # so lange wird auf frische Agentendaten gewartet
@@ -114,10 +117,7 @@ def system_images(system: System) -> list[dict]:
     for c in containers:
         iid = c.get("image_id", "")
         if IMAGE_ID.match(iid) and iid not in seen:
-            ref = c.get("image", "")
-            if ref.startswith("sha256:") or not ref:   # Tag zeigt inzwischen woanders hin: Container nennen
-                ref = f"{c.get('name') or 'container'} ({iid[7:19]})"
-            seen[iid] = ref[:200]
+            seen[iid] = format_image_ref(c.get("image", ""), iid, c.get("name") or "")
     return [{"id": i, "ref": ref} for i, ref in sorted(seen.items())]
 
 
@@ -128,32 +128,37 @@ ACTIVE = ("collecting", "queued", "running")
 
 def enqueue_scan_run(ctx: Context, trigger: str) -> ScanRun:
     """Scan sofort mit den vorhandenen Daten einreihen (ohne vorher frische Agentendaten anzufordern)."""
-    with ctx.session_factory() as s:
-        if s.scalar(select(ScanRun.id).where(ScanRun.status.in_(ACTIVE)).limit(1)):
-            raise ScanAlreadyActive("A scan is already running")
-        run = ScanRun(status="queued", trigger=trigger, canary_status="offen")
-        s.add(run)
-        s.flush()
-        _create_job(ctx, s, run)
-        s.commit()
+    with _scan_lock:
+        with ctx.session_factory() as s:
+            if s.scalar(select(ScanRun.id).where(ScanRun.status.in_(ACTIVE)).limit(1)):
+                raise ScanAlreadyActive("A scan is already running")
+            run = ScanRun(status="queued", trigger=trigger, canary_status="offen")
+            s.add(run)
+            s.flush()
+            _create_job(ctx, s, run)
+            s.commit()
     watchdog.run_started(ctx, run.id, trigger)
     return run
 
 
 def request_scan_run(ctx: Context, trigger: str) -> ScanRun:
-    """Erst frische Daten von allen Agenten anfordern, dann scannen. Die Agenten fragen alle 5 min nach
-    (`/api/agent/poll`); der Server kann sie zu nichts anderem als ihrem normalen Report veranlassen."""
-    with ctx.session_factory() as s:
-        if s.scalar(select(ScanRun.id).where(ScanRun.status.in_(ACTIVE)).limit(1)):
-            raise ScanAlreadyActive("A scan is already running")
-        if s.scalar(select(System.id).where(System.status == "active").limit(1)):
-            run = ScanRun(status="collecting", trigger=trigger, canary_status="offen")
-            s.add(run)
-            s.flush()
-            put_setting(s, REFRESH_KEY, {"run_id": run.id, "at": datetime.now(timezone.utc).isoformat(), "clock": ctx.clock()})
-            s.commit()
-            watchdog.run_started(ctx, run.id, trigger)
-            return run
+    """Erst frische Daten von allen Agenten anfordern, dann scannen."""
+    with _scan_lock:
+        with ctx.session_factory() as s:
+            if s.scalar(select(ScanRun.id).where(ScanRun.status.in_(ACTIVE)).limit(1)):
+                raise ScanAlreadyActive("A scan is already running")
+            if s.scalar(select(System.id).where(System.status == "active").limit(1)):
+                run = ScanRun(status="collecting", trigger=trigger, canary_status="offen")
+                s.add(run)
+                s.flush()
+                put_setting(s, REFRESH_KEY, {"run_id": run.id, "at": datetime.now(timezone.utc).isoformat(), "clock": ctx.clock()})
+                s.commit()
+                started = run
+            else:
+                started = None
+    if started is not None:
+        watchdog.run_started(ctx, started.id, trigger)
+        return started
     return enqueue_scan_run(ctx, trigger)
 
 
@@ -215,12 +220,15 @@ def advance_collecting_runs(ctx: Context) -> None:
         s.commit()
 
 
-def agent_should_report(ctx: Context, system: System) -> bool:
+def agent_should_report(ctx: Context, system: System, s=None) -> bool:
     seen = system.last_seen
     if seen is None or (datetime.now(timezone.utc) - seen).total_seconds() > REPORT_INTERVAL:
         return True
-    with ctx.session_factory() as s:
+    if s is not None:
         req = refresh_request(s)
+    else:
+        with ctx.session_factory() as sess:
+            req = refresh_request(sess)
     return req is not None and seen < req["at"]
 
 
@@ -283,9 +291,10 @@ def _send(ctx: Context, run_id: int, info: dict) -> None:
     with ctx.session_factory() as s:
         info["coverage"] = calculate_coverage_matrix(s, None, lambda i: sbom_path(ctx, i).is_file(),
                                                      lambda sid, i: image_sbom_path(ctx, sid, i).is_file())
-    with ctx.session_factory() as s:
-        s.get(ScanRun, run_id).coverage_percent = info["coverage"].get("coverage_percent")
-        s.commit()
+        run_row = s.get(ScanRun, run_id)
+        if run_row is not None:
+            run_row.coverage_percent = info["coverage"].get("coverage_percent")
+            s.commit()
     notifier = ctx.notifier
     if info.get("trigger") == "short" and not short_run_notable(info):
         # Kurzlauf: nur melden, wenn er etwas Neues findet; sonst kämen vier gleiche Berichte am Tag
@@ -319,8 +328,10 @@ def _send(ctx: Context, run_id: int, info: dict) -> None:
 
 def _set_notify_status(ctx: Context, run_id: int, status: str) -> None:
     with ctx.session_factory() as s:
-        s.get(ScanRun, run_id).notify_status = status
-        s.commit()
+        run_row = s.get(ScanRun, run_id)
+        if run_row is not None:
+            run_row.notify_status = status
+            s.commit()
 
 
 def short_run_notable(info: dict) -> bool:
@@ -350,6 +361,8 @@ def process_scan_result(ctx: Context, job_id: int, result: WorkerResultIn) -> Sc
         if job is None or job.status != "running":
             raise JobStateError("Job is not in state 'running'")
         run = s.get(ScanRun, job.run_id)
+        if run is None:
+            raise JobStateError("Scan run for this job no longer exists")
         previous_finished = s.scalar(select(ScanRun.finished_at).where(ScanRun.id != run.id,
                                      ScanRun.finished_at.is_not(None)).order_by(ScanRun.finished_at.desc()).limit(1))
         expected = {x["id"]: x for x in json.loads(job.payload)["systems"]}
@@ -482,8 +495,10 @@ def process_scan_result(ctx: Context, job_id: int, result: WorkerResultIn) -> Sc
                                          [x["id"] for x in expected.values()],
                                          [(x["id"], i["id"]) for x in expected.values() for i in x.get("images", [])])
     with ctx.session_factory() as s:
-        s.get(ScanRun, run_id).archive_status = info["archive_status"]
-        s.commit()
+        run_row = s.get(ScanRun, run_id)
+        if run_row is not None:
+            run_row.archive_status = info["archive_status"]
+            s.commit()
     _send(ctx, run_id, info)
     with ctx.session_factory() as s:
         return s.get(ScanRun, run_id)
@@ -498,6 +513,9 @@ def fail_job(ctx: Context, job_id: int, error: str, allowed=("running",)) -> Non
             raise JobStateError("Job cannot be marked as failed")
         job.status, job.error_message, job.finished_at = "failed", error, now
         run = s.get(ScanRun, job.run_id)
+        if run is None:
+            s.commit()
+            return
         run.status, run.error, run.finished_at, run.canary_status = "failed", error, now, "fehler"
         run.canary_details = error
         run.summary_counts = json.dumps(_counts(s))

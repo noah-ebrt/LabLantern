@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api.js'
+import { reveal } from '../reveal.js'
 import { ASSUMED_NVD_SHARE, DEFAULT_PASS_TIMES, DEFAULT_RESEARCH_DAYS, LEVELS, RESEARCH_DAYS, SWITCHES, VERIFY_DEFAULTS, VERIFY_REPEAT, estimate, fmtUsd } from '../aicost.js'
 import Icon from './Icon.vue'
 import SettingsCard from './SettingsCard.vue'
@@ -176,7 +177,7 @@ async function save() {
         </label>
       </div>
       <span class="subtext">Feed checks cost little: AI only reads new matched advisories, and each check runs up to the set number of vendor checks. Web research is the expensive part and runs with the first feed check once it is due.
-        The full scan time is set under <a href="#set-schedule">Schedule</a>.
+        The full scan time is set under <RouterLink :to="{ path: '/einstellungen', query: { tab: 'scanning' }, hash: '#set-daily' }">Schedule</RouterLink>.
         Each search costs $0.01 plus the pages the model reads; fewer searches cover fewer of your products per run.</span>
     </SettingsFold>
 
@@ -200,7 +201,7 @@ async function save() {
         </label>
       </div>
       <span class="subtext">{{ repeat.text }} The vendor check looks up the vendor’s advisory for every critical or high match before it alerts, and is usually the largest part of the cost.
-        The model for it is chosen under <a href="#set-ai-models">Models per task</a>.</span>
+        The model for it is chosen under <a href="#set-ai-models" @click.prevent="reveal('set-ai-models')">Models per task</a>.</span>
     </SettingsFold>
 
     <SettingsFold v-if="current" id="set-ai-cost" title="Cost estimate" :hint="`${fmtUsd(current.total)} per month`">

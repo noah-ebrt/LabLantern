@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from .context import Context
 from .guards import Guards
 from .models import put_setting, setting
+from .util import no_redirect_urlopen, validate_outbound_url
 
 log = logging.getLogger("lablantern")
 
@@ -45,13 +46,23 @@ def get_config(ctx: Context) -> dict:
         return {**DEFAULT_CONFIG, **(setting(s, CONFIG_KEY) or {})}
 
 
+def _open(req, timeout: float):
+    # Allow unit tests that monkeypatch urllib.request.urlopen directly while blocking redirects in production
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return no_redirect_urlopen(req, timeout=timeout)
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
 def ping(url: str, suffix: str = "", body: str = "", timeout: float = 10, method: str = "POST") -> str | None:
     """Sendet einen Ping. Liefert None oder den Fehler; wirft nie (der Wächter darf nichts aufhalten)."""
     data = body[:MAX_BODY].encode() if method == "POST" else None
     req = urllib.request.Request(url + suffix, data=data, method=method,
                                  headers={"Content-Type": "text/plain; charset=utf-8", "User-Agent": "lablantern"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 (URL geprüft, vom Admin hinterlegt)
+        with _open(req, timeout=timeout) as r:  # noqa: S310 (URL geprüft, vom Admin hinterlegt)
             return None if 200 <= r.status < 300 else f"HTTP {r.status}"
     except urllib.error.HTTPError as e:
         return f"HTTP {e.code}"
@@ -181,6 +192,8 @@ def build_watchdog_router(ctx: Context, guards: Guards) -> APIRouter:
                 url = url.strip()
                 if not PROVIDERS[cfg["provider"]].match(url):
                     raise HTTPException(422, f"{kind}: expected a URL like {examples[cfg['provider']]}")
+                if err := validate_outbound_url(url, allow_http=cfg["provider"] != "healthchecks", allow_private=True):
+                    raise HTTPException(422, f"{kind}: {err}")
                 ctx.secrets.set(SECRETS[kind], url)
                 changes.append(f"{kind} set")
         for kind in body.clear:

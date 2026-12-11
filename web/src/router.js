@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { setUnauthorizedHandler } from './api.js'
 import { routeFor } from './guard.js'
-import { refreshSession, session } from './session.js'
+import { clearSession, refreshSession, session } from './session.js'
 import LoginView from './views/LoginView.vue'
 import OverviewView from './views/OverviewView.vue'
 import SettingsView from './views/SettingsView.vue'
@@ -29,7 +30,21 @@ export const router = createRouter({
   ],
 })
 
+setUnauthorizedHandler(() => {
+  if (!session.authenticated) return
+  clearSession()
+  if (router.currentRoute.value.path !== '/login') router.push('/login')
+})
+
 router.beforeEach(async (to) => {
-  if (!session.loaded) await refreshSession()
+  if (!session.loaded) {
+    try {
+      await refreshSession()
+    } catch {
+      /* server unreachable / transient 502: fall through to login so the UI does not blank */
+      clearSession()
+      return to.path === '/login' ? true : '/login'
+    }
+  }
   return routeFor(session, to.path) ?? true
 })

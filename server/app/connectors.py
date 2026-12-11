@@ -311,11 +311,10 @@ def build_connectors_router(ctx: Context, guards: Guards) -> APIRouter:
             raise HTTPException(422, "URL must look like http://npm.lan:81")
         with ctx.session_factory() as s:
             old = (setting(s, NPM_CONFIG) or {}).get("url")
-        if body.password is None and (err := kept_secret_error(ctx.secrets, NPM_SECRET, old, url, "password")):
-            raise HTTPException(422, err)
-        if body.password is not None:
-            ctx.secrets.set(NPM_SECRET, body.password)
-        with ctx.session_factory() as s:
+            if body.password is None and (err := kept_secret_error(ctx.secrets, NPM_SECRET, old, url, "password")):
+                raise HTTPException(422, err)
+            if body.password is not None:
+                ctx.secrets.set(NPM_SECRET, body.password, session=s)
             put_setting(s, NPM_CONFIG, {"url": url.rstrip("/"), "email": body.email.strip(), "system_id": body.system_id})
             ctx.audit(s, found[0].username, "connector.npm.saved", url)
             s.commit()
@@ -323,8 +322,8 @@ def build_connectors_router(ctx: Context, guards: Guards) -> APIRouter:
 
     @router.delete("/npm")
     def remove(found=Depends(guards.require_admin)):
-        ctx.secrets.delete(NPM_SECRET)
         with ctx.session_factory() as s:
+            ctx.secrets.delete(NPM_SECRET, session=s)
             for key in (NPM_CONFIG, NPM_STATE):
                 put_setting(s, key, None)
             ctx.audit(s, found[0].username, "connector.npm.removed", "")

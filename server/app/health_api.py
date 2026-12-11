@@ -267,7 +267,7 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
         with ctx.session_factory() as s:
             monitors, checks = load(s)
             src = sources(s)
-            auth_ids = {c.id for cs in checks.values() for c in cs if c.kind == "http" and ctx.secrets.meta(secret_name(c.id))}
+            auth_ids = {c.id for cs in checks.values() for c in cs if c.kind == "http" and ctx.secrets.meta(secret_name(c.id), session=s)["set"]}
             out = []
             for m in monitors:
                 segs = state_durations(s, m.id, now - 86400, now, 48)
@@ -404,10 +404,10 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
                 s.add(c)
             elif c.kind == "http" and c_in.auth is None:
                 # gespeicherter Authorization-Header nie an eine andere Gegenstelle (oder ohne TLS) schicken
-                before = json.loads(c.params or "{}")
+                before = params_of(c)
                 def where(p: dict, host: str) -> tuple:
                     return (p.get("target") or host or "").lower(), p.get("scheme"), p.get("port")
-                if where(before, old_host) != where(params, m.host) and ctx.secrets.meta(secret_name(c.id))["set"]:
+                if where(before, old_host) != where(params, m.host) and ctx.secrets.meta(secret_name(c.id), session=s)["set"]:
                     raise HTTPException(422, "The address changed: enter the Authorization header again "
                                              "(a stored header is never sent to a new address)")
             c.params = json.dumps(params)
@@ -421,7 +421,6 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
                 tokens[str(c.id)] = token
             if c.kind == "http" and c_in.auth is not None:
                 secret_ops.append((secret_name(c.id), c_in.auth or None))
-            engine.poke(c.id)
         for cid, c in existing.items():
             if cid in keep:
                 continue
@@ -429,14 +428,12 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
                 continue   # die Agentenprüfung eines Agenten-Hosts bleibt immer
             secret_ops.append((secret_name(cid), None))
             s.delete(c)
-        return secret_ops
-
-    def _apply_secrets(ops: list) -> None:
-        for name, value in ops:
+        for name, value in secret_ops:
             if value:
-                ctx.secrets.set(name, value)
+                ctx.secrets.set(name, value, session=s)
             else:
-                ctx.secrets.delete(name)
+                ctx.secrets.delete(name, session=s)
+        return sorted(keep)
 
     @router.post("/monitors")
     def create(body: MonitorIn, found=Depends(guards.require_admin)):
@@ -450,10 +447,11 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
                               critical=body.critical, paused=body.paused, created_at=now, state="unknown", state_since=now)
             s.add(m)
             s.flush()
-            ops = _store_checks(s, m, items, tokens)
+            poked = _store_checks(s, m, items, tokens)
             ctx.audit(s, found[0].username, "health.monitor.created", m.name)
             s.commit()
-        _apply_secrets(ops)
+        for cid in poked:
+            engine.poke(cid)
         feed.refresh()
         return {"id": m.id, "slug": m.slug, "heartbeat_tokens": tokens}
 
@@ -473,10 +471,11 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
                 m.name = body.name.strip()
             old_host = m.host
             m.host, m.critical, m.paused = body.host.strip(), body.critical, body.paused
-            ops = _store_checks(s, m, items, tokens, old_host)
+            poked = _store_checks(s, m, items, tokens, old_host)
             ctx.audit(s, found[0].username, "health.monitor.updated", m.name)
             s.commit()
-        _apply_secrets(ops)
+        for cid in poked:
+            engine.poke(cid)
         feed.refresh()
         return {"id": m.id, "slug": m.slug, "heartbeat_tokens": tokens}
 
@@ -543,9 +542,10 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
         if c.kind in FRITZ_KINDS:
             with ctx.session_factory() as s:
                 cfg = setting(s, "fritz.config")
-            if not cfg or not ctx.secrets.get("fritz.password"):
+                fritz_pw = ctx.secrets.get("fritz.password", session=s) if cfg else None
+            if not cfg or not fritz_pw:
                 raise HTTPException(422, "FRITZ!Box connector not set up")
-            fritz = {"url": tr064_url(cfg["url"]), "user": cfg["user"], "password": ctx.secrets.get("fritz.password")}
+            fritz = {"url": tr064_url(cfg["url"]), "user": cfg["user"], "password": fritz_pw}
         spec = ProbeSpec(kind=c.kind, host=host or "fritz.box", params=params, timeout=c.timeout_s,
                          auth=c.auth or None, fritz=fritz)
         t0 = time.monotonic()
@@ -613,11 +613,12 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
             row = HealthWebhook(target=target, created_at=ctx.clock())
             _filters(row, body)
             s.add(row)
+            s.flush()
+            ctx.secrets.set(url_name(row.id), body.url.strip(), session=s)
+            ctx.secrets.set(key_name(row.id), key, session=s)
             ctx.audit(s, found[0].username, "health.webhook.created", f"{row.name} → {target}")
             s.commit()
             webhook_id = row.id
-        ctx.secrets.set(url_name(webhook_id), body.url.strip())
-        ctx.secrets.set(key_name(webhook_id), key)
         return {"id": webhook_id, "secret": key}
 
     @router.put("/webhooks/{webhook_id}")

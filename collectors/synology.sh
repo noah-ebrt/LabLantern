@@ -10,10 +10,13 @@ D=${LL_DIR:-/etc/lablantern-collector}
 . /etc.defaults/VERSION
 PATH=$PATH:/usr/local/bin
 
-esc() { sed 's/\\/\\\\/g; s/"/\\"/g'; }
+TAB=$(printf '\t')
+CR=$(printf '\r')
+esc() { sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/${TAB}/\\\\t/g; s/${CR}//g"; }
 
 packages() {   # "name version" je Zeile, aus den INFO-Dateien der Pakete
 	for info in /var/packages/*/INFO; do
+		[ -f "$info" ] || continue
 		name=$(sed -n 's/^package="\(.*\)"$/\1/p' "$info")
 		ver=$(sed -n 's/^version="\(.*\)"$/\1/p' "$info")
 		[ -n "$name" ] && [ -n "$ver" ] && printf '%s %s\n' "$name" "$ver"
@@ -24,13 +27,20 @@ packages() {   # "name version" je Zeile, aus den INFO-Dateien der Pakete
 containers() {   # höchstens 50, wie die API erlaubt
 	command -v docker >/dev/null 2>&1 || return 0
 	n=0
-	for id in $(docker ps -q | head -n 50); do
-		# shellcheck disable=SC2046 # Name, Image und ID trennen
-		set -- $(docker inspect -f '{{.Name}} {{.Config.Image}} {{.Image}}' "$id")
-		digests=$(docker image inspect -f '{{range .RepoDigests}}"{{.}}",{{end}}' "$3" | sed 's/,$//')
+	for id in $(docker ps -q 2>/dev/null | head -n 50); do
+		info=$(docker inspect -f '{{.Name}} {{.Config.Image}} {{.Image}}' "$id" 2>/dev/null) || continue
+		# shellcheck disable=SC2086 # Name, Image und ID trennen
+		set -- $info
+		[ $# -ge 3 ] || continue
+		digests=$(docker image inspect -f '{{range .RepoDigests}}{{.}}
+{{end}}' "$3" 2>/dev/null | esc | awk 'NF {printf "%s\"%s\"", (i++ ? "," : ""), $0}')
 		[ "$n" -gt 0 ] && printf ','
-		printf '{"name":"%s","image":"%s","image_id":"%s","repo_digests":[%s]' "${1#/}" "$(printf %s "$2" | esc)" "$3" "$digests"
-		command -v syft >/dev/null 2>&1 && printf ',"sbom":%s' "$(syft -q "docker:$3" -o cyclonedx-json)"
+		printf '{"name":"%s","image":"%s","image_id":"%s","repo_digests":[%s]' \
+			"$(printf %s "${1#/}" | esc)" "$(printf %s "$2" | esc)" "$(printf %s "$3" | esc)" "$digests"
+		if command -v syft >/dev/null 2>&1; then
+			sbom=$(syft -q "docker:$3" -o cyclonedx-json 2>/dev/null || true)
+			[ -n "$sbom" ] && printf ',"sbom":%s' "$sbom"
+		fi
 		printf '}'
 		n=$((n + 1))
 	done
@@ -41,9 +51,9 @@ trap 'rm -f "$H"' EXIT
 printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$(cat "$D/token")" > "$H"
 {
 	printf '{"schema":"v1","os":{"id":"dsm","name":"Synology DSM","version":"%s-%s"},"packages":[' \
-		"$(printf %s "$productversion" | esc)" "$buildnumber"
+		"$(printf %s "$productversion" | esc)" "$(printf %s "$buildnumber" | esc)"
 	packages | esc | awk '{printf "%s{\"ecosystem\":\"synology\",\"name\":\"%s\",\"version\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2}'
 	printf '],"containers":['
 	containers
 	printf ']}'
-} | curl -fsS --cacert "$D/ca.crt" -H @"$H" --data-binary @- "$(cat "$D/url")/api/collector/v1/report"
+} | curl -fsS --max-time 300 --cacert "$D/ca.crt" -H @"$H" --data-binary @- "$(cat "$D/url")/api/collector/v1/report"

@@ -58,6 +58,8 @@ fi
 
 say "Building and starting LabLantern; the first build takes a few minutes ..."
 docker compose up -d --build
+# Remove the one-shot agent build containers so their large build image is not left attached to stopped containers.
+docker compose rm -f agent-key agent-build agent-sign >/dev/null 2>&1 || true
 
 host=$(sed -n 's/^LABLANTERN_HOSTNAMES=\([^,]*\).*/\1/p' .env)
 ip=$(sed -n 's/^LABLANTERN_BIND_IP=\([0-9.]*\).*/\1/p' .env)

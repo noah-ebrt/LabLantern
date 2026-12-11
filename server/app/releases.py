@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends
 from .context import Context
 from .guards import Guards
 from .models import put_setting, setting
+from .util import version_tuple as _version
 
 log = logging.getLogger("lablantern.releases")
 
@@ -28,10 +29,6 @@ MAX_FILE = 200 * 1024 * 1024
 
 class ReleaseError(Exception):
     pass
-
-
-def _version(v: str) -> tuple:
-    return tuple(int(p) if p.isdigit() else 0 for p in (v or "0").split("."))
 
 
 def _get_setting(ctx: Context, key: str) -> dict | None:

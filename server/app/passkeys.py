@@ -9,11 +9,13 @@ import hashlib
 import ipaddress
 import json
 import secrets
+import threading
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from webauthn import (generate_authentication_options, generate_registration_options, options_to_json,
                       verify_authentication_response, verify_registration_response)
 from webauthn.helpers import bytes_to_base64url, decode_credential_public_key
@@ -22,12 +24,13 @@ from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyC
                                       ResidentKeyRequirement, UserVerificationRequirement)
 
 from . import auth
-from .agent_api import _version, pending_actions
+from .agent_api import pending_actions
 from .api import open_session, set_session_cookie
 from .context import Context
 from .guards import Guards, client_ip
 from .models import AdminUser, AgentCommand, Pairing, Passkey, System, put_setting, setting
 from .pairing import approve_pairing
+from .util import version_tuple as _version
 
 TRUST_KEY = "passkeys.trust"   # {"rev", "envelope", "assertion"}: die Liste, der die Agenten vertrauen
 CHALLENGE_TTL = 300.0
@@ -121,15 +124,19 @@ def trust_for_agents(s) -> dict | None:
 class _Challenges:
     def __init__(self, ctx: Context):
         self.ctx = ctx
+        self._lock = threading.Lock()
         self.items: dict[str, tuple[float, bytes, dict]] = {}
 
     def put(self, key: str, challenge: bytes, **data) -> None:
         now = self.ctx.clock()
-        self.items = {k: v for k, v in self.items.items() if v[0] > now}
-        self.items[key] = (now + CHALLENGE_TTL, challenge, data)
+        with self._lock:
+            for k in [k for k, v in self.items.items() if v[0] <= now]:
+                del self.items[k]
+            self.items[key] = (now + CHALLENGE_TTL, challenge, data)
 
     def pop(self, key: str) -> tuple[bytes, dict]:
-        item = self.items.pop(key, None)
+        with self._lock:
+            item = self.items.pop(key, None)
         if item is None or item[0] < self.ctx.clock():
             raise HTTPException(400, "Passkey request expired, please try again")
         return item[1], item[2]
@@ -151,10 +158,11 @@ def build_passkeys_router(ctx: Context, guards: Guards) -> APIRouter:
         pk = s.scalar(select(Passkey).where(Passkey.credential_id == cid)) if cid in allowed else None
         if pk is None:
             raise HTTPException(400, "This passkey is not allowed here")
+        rp = need_rp()
         try:
             res = verify_authentication_response(
-                credential=credential, expected_challenge=challenge, expected_rp_id=need_rp(),
-                expected_origin=_origins(need_rp(), ctx), credential_public_key=pk.public_key,
+                credential=credential, expected_challenge=challenge, expected_rp_id=rp,
+                expected_origin=_origins(rp, ctx), credential_public_key=pk.public_key,
                 credential_current_sign_count=pk.sign_count, require_user_verification=True)
         except Exception:
             raise HTTPException(400, "Passkey verification failed") from None
@@ -212,7 +220,11 @@ def build_passkeys_router(ctx: Context, guards: Guards) -> APIRouter:
             s.add(Passkey(user_id=user.id, credential_id=bytes_to_base64url(res.credential_id),
                           public_key=res.credential_public_key, sign_count=res.sign_count,
                           name=body.name, created_at=ctx.clock()))
-            s.flush()
+            try:
+                s.flush()
+            except IntegrityError:
+                s.rollback()
+                raise HTTPException(409, "This passkey is already registered") from None
             if _get_trust(s) is None:   # allererster Schlüssel: Agenten übernehmen die Liste einmalig ungeprüft
                 _set_trust(s, {"rev": 1, "envelope": _trust_envelope(ctx, s, 1, rp), "assertion": None})
             ctx.audit(s, user.username, "passkey.registered", body.name)
@@ -225,6 +237,11 @@ def build_passkeys_router(ctx: Context, guards: Guards) -> APIRouter:
             pk = s.get(Passkey, key_id)
             if pk is None or pk.user_id != found[0].id:
                 raise HTTPException(404, "Passkey not found")
+            trust = _get_trust(s)
+            if trust is not None:
+                trusted = _trusted_ids(trust)
+                if pk.credential_id in trusted and len(trusted) <= 1:
+                    raise HTTPException(409, "Cannot delete the last trusted passkey; register and sign a replacement first")
             s.delete(pk)
             ctx.audit(s, found[0].username, "passkey.deleted", pk.name)
             s.commit()
@@ -286,6 +303,8 @@ def build_passkeys_router(ctx: Context, guards: Guards) -> APIRouter:
                 ctx.login_ip_limiter.fail(f"ip:{client_ip(request)}")
                 raise
             user = s.get(AdminUser, data["user_id"])
+            if user is None:
+                raise HTTPException(401, "Login failed")
             raw, result = open_session(ctx, s, user, request, " with passkey")
         set_session_cookie(ctx, response, raw)
         return result
@@ -326,6 +345,8 @@ def build_passkeys_router(ctx: Context, guards: Guards) -> APIRouter:
                 raise HTTPException(409, "Another action is still running on this host")
             verify(s, body.credential, challenge, data["allowed"])
             system = s.get(System, system_id)
+            if system is None or system.status != "active":
+                raise HTTPException(404, "No active system with this ID")
             cmd = AgentCommand(system_id=system_id, type=env["type"], created_by=found[0].username,
                                created_at=ctx.clock(), params_json=json.dumps({
                                    **{k: str(v) for k, v in env["params"].items()},
@@ -427,7 +448,6 @@ def build_passkeys_router(ctx: Context, guards: Guards) -> APIRouter:
                     raise HTTPException(400, "Confirmation does not match this pairing")
                 verify(s, body.credential, challenge, data["allowed"])
             system = approve_pairing(ctx, s, p, found[0].username)
-            s.commit()
             return {"ok": True, "system_id": system.id}
 
     return router

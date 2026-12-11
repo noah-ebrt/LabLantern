@@ -463,7 +463,9 @@ class HealthEngine:
                          .where(HealthCheck.paused.is_(False), HealthMonitor.paused.is_(False),
                                 HealthCheck.kind.in_(("agent", "heartbeat")))).all()
         for c, m in rows:
-            if self.next_due.get(c.id, 0) > now:
+            with self._lock:
+                due = self.next_due.get(c.id, 0)
+            if due > now:
                 continue
             if c.kind == "agent":
                 sys = s.get(System, m.system_id) if m.system_id else None

@@ -8,9 +8,10 @@ const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 // Probleme je Reiter für die Zähler an den Reitern. Ein Endpunkt, der nicht antwortet, lässt nur seinen Punkt weg.
 export async function loadSettingsSummary() {
   const get = (url) => api.get(url).catch(() => null)
-  const [schedule, report, notify, watchdog, npm, fritz, cf, level, ai, passkeys, release] = await Promise.all([
+  const [schedule, report, notify, watchdog, npm, fritz, cf, opnsense, unifi, traefik, level, ai, passkeys, release] = await Promise.all([
     get('/api/settings/schedule'), get('/api/settings/report-policy'), get('/api/integrations/notifications'),
     get('/api/settings/watchdog'), get('/api/settings/npm'), get('/api/settings/fritzbox'), get('/api/settings/cftunnel'),
+    get('/api/settings/router/opnsense'), get('/api/settings/router/unifi'), get('/api/settings/traefik'),
     get('/api/early-warnings/ai-level'), get('/api/ai'), get('/api/passkeys'), get('/api/settings/releases'),
   ])
   const items = []
@@ -43,11 +44,14 @@ export async function loadSettingsSummary() {
     if (failing) problem('alerts', 'A watchdog ping is failing', 'danger')
   }
 
-  const sources = [npm, fritz, cf].filter(Boolean)
-  if (sources.length) {
+  const sources = [npm, fritz, opnsense, unifi, cf].filter(Boolean)
+  const traefikActive = Boolean(traefik?.routers?.length || traefik?.exposed?.length)
+  if (sources.length || traefik) {
     const connected = sources.filter((s) => s.config)
+    const total = sources.length + (traefik ? 1 : 0)
+    const activeCount = connected.length + (traefikActive ? 1 : 0)
     const failing = connected.filter((s) => s.state?.configured && !s.state.ok).length
-    item('Exposure', failing ? `${failing} failing` : `${connected.length} of 3`, 'exposure', 'set-npm', failing ? 'danger' : '')
+    item('Exposure', failing ? `${failing} failing` : `${activeCount} of ${total}`, 'exposure', 'set-npm', failing ? 'danger' : '')
     if (failing) problem('exposure', `${failing} exposure source${failing > 1 ? 's' : ''} failing`, 'danger')
   }
 

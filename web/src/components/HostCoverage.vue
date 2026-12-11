@@ -1,9 +1,10 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { HOST_CHECKS, checkClass, fmtNum as fmt, label } from '../labels.js'
 import { useLive } from '../live.js'
-import { ago, fmtDateTime } from '../time.js'
+import { ago, fmtDateTime, isoDay } from '../time.js'
+import { useClipboard } from '../composables/useClipboard.js'
 import Icon from './Icon.vue'
 
 // Zeile der Abdeckungsmatrix in der Host-Ansicht: Prüfungen, letzter Scan und was nicht prüfbar war
@@ -27,17 +28,20 @@ function split(check) {
   const m = detail.match(COMMAND)
   return m ? { text: detail.replace(m[0], '').trim(), command: m[1].trim() } : { text: detail, command: '' }
 }
-const copied = ref('')
-async function copy(key, text) {
-  try {
-    await navigator.clipboard.writeText(text)
-    copied.value = key
-    setTimeout(() => { if (copied.value === key) copied.value = '' }, 1600)
-  } catch { /* ohne Clipboard-Rechte bleibt der Befehl markierbar */ }
-}
+const { copied, copy: copyClip } = useClipboard(1600)
+const copy = (key, text) => copyClip(text, key)
 
 const row = ref(null)
 const error = ref('')
+const checkRows = computed(() => {
+  if (!row.value?.checks) return []
+  return HOST_CHECKS.filter(([key]) => row.value.checks[key]).map(([key, name]) => ({
+    key,
+    label: name,
+    check: row.value.checks[key],
+    parts: split(row.value.checks[key]),
+  }))
+})
 async function load() {
   try {
     row.value = await api.get(`/api/systems/${props.systemId}/coverage`)
@@ -49,7 +53,6 @@ onMounted(load)
 useLive(['systems'], load)
 
 // Ausnahme von der Abdeckung (z. B. gestoppte Test-VM): mit Grund und Datum, höchstens 180 Tage
-const isoDay = (days) => new Date(Date.now() + days * 86400000).toISOString().slice(0, 10)
 const excluding = ref(false)
 const exclude = ref({ until: '', reason: '' })
 const busy = ref(false)
@@ -118,18 +121,18 @@ async function includeAgain() {
       <div class="table-wrap">
         <table class="data-table detail-table">
           <tbody>
-            <tr v-for="[k, l] in HOST_CHECKS.filter(([key]) => row.checks[key])" :key="k">
-              <th scope="row">{{ l }}</th>
-              <td><span :class="checkClass(row.checks[k].status)">{{ label(row.checks[k].status) }}</span></td>
+            <tr v-for="item in checkRows" :key="item.key">
+              <th scope="row">{{ item.label }}</th>
+              <td><span :class="checkClass(item.check.status)">{{ label(item.check.status) }}</span></td>
               <td>
-                <span class="detail-text">{{ split(row.checks[k]).text }}</span>
-                <span v-if="split(row.checks[k]).command" class="fix-cmd">
-                  <code class="mono">{{ split(row.checks[k]).command }}</code>
-                  <button class="btn-sm" :aria-label="`Copy command for ${l}`" @click="copy(k, split(row.checks[k]).command)">
-                    <Icon :name="copied === k ? 'check' : 'copy'" :size="13" />{{ copied === k ? 'Copied' : 'Copy' }}
+                <span class="detail-text">{{ item.parts.text }}</span>
+                <span v-if="item.parts.command" class="fix-cmd">
+                  <code class="mono">{{ item.parts.command }}</code>
+                  <button class="btn-sm" :aria-label="`Copy command for ${item.label}`" @click="copy(item.key, item.parts.command)">
+                    <Icon :name="copied === item.key ? 'check' : 'copy'" :size="13" />{{ copied === item.key ? 'Copied' : 'Copy' }}
                   </button>
                 </span>
-                <span class="subtext">{{ split(row.checks[k]).command ? 'Run this on the host, then press Report now.' : STATUS_HELP[row.checks[k].status] }}</span>
+                <span class="subtext">{{ item.parts.command ? 'Run this on the host, then press Report now.' : STATUS_HELP[item.check.status] }}</span>
               </td>
             </tr>
           </tbody>

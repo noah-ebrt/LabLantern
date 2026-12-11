@@ -12,7 +12,8 @@ from .guards import Guards
 from .models import Finding, ScanJob, ScanRun, System
 from .notify import load_notification_urls
 from .reportpolicy import reports_paused_until
-from .scanrun import collection_progress, image_sbom_path
+from .scanrun import collection_progress, image_sbom_path, sbom_path
+from .util import version_tuple
 from .worker_api import worker_last_seen
 
 
@@ -62,7 +63,7 @@ def build_overview_router(ctx: Context, guards: Guards) -> APIRouter:
                                     .where(Finding.status == "open", fixable_now()).group_by(Finding.severity)):
                 if sev in fixable:
                     fixable[sev] = n
-            cov = calculate_coverage_matrix(s, now, lambda i: (ctx.settings.data_dir / "sboms" / f"{i}.json").is_file(),
+            cov = calculate_coverage_matrix(s, now, lambda i: sbom_path(ctx, i).is_file(),
                                           lambda sid, i: image_sbom_path(ctx, sid, i).is_file())
             last = latest_finished_run(s)
             newest = s.scalar(select(ScanRun).order_by(ScanRun.started_at.desc(), ScanRun.id.desc()).limit(1))
@@ -94,8 +95,10 @@ def build_overview_router(ctx: Context, guards: Guards) -> APIRouter:
                         active_run["claimed_at"] = job.claimed_at
         from .earlywarning import overview_summary
         from .schedule import get_short_schedule, get_timezone, next_run_iso, next_short_iso
+        from .watchdog import SECRETS as WATCHDOG_SECRETS
         with ctx.session_factory() as s:
             early = overview_summary(ctx, s)
+            wd_configured = any(ctx.secrets.meta(n, session=s)["set"] for n in WATCHDOG_SECRETS.values())
         return {
             "short_run": {**get_short_schedule(ctx), "next_run": next_short_iso(ctx)},
             "early_warning": early,
@@ -116,7 +119,7 @@ def build_overview_router(ctx: Context, guards: Guards) -> APIRouter:
             "active_run": active_run,
             "next_run": next_run_iso(ctx),
             "worker": worker_last_seen(ctx),
-            "watchdog": {"configured": False},
+            "watchdog": {"configured": wd_configured},
             "setup_hints": [{"id": "notifications", "done": notifications_done}],
             "reports_paused_until": reports_paused_until(ctx, datetime.now(ZoneInfo(get_timezone(ctx))).date()),
         }
@@ -129,7 +132,7 @@ def build_overview_router(ctx: Context, guards: Guards) -> APIRouter:
     def system_coverage(system_id: int):
         """Zeile der Abdeckungsmatrix für die Host-Detailansicht: Prüfungen, letzter Scan, was nicht prüfbar war."""
         with ctx.session_factory() as s:
-            cov = calculate_coverage_matrix(s, None, lambda i: (ctx.settings.data_dir / "sboms" / f"{i}.json").is_file(),
+            cov = calculate_coverage_matrix(s, None, lambda i: sbom_path(ctx, i).is_file(),
                                           lambda sid, i: image_sbom_path(ctx, sid, i).is_file())
         row = next((r for r in cov["systems"] if r["system_id"] == system_id), None)
         if row is None:
@@ -151,14 +154,14 @@ def build_overview_router(ctx: Context, guards: Guards) -> APIRouter:
 
 def pending_updates(ctx: Context) -> dict:
     """Was auf den Hosts zu aktualisieren ist: der Agent (neue Version freigegeben) und Sicherheitsupdates."""
-    from .agent_api import _version
+    from .agent_api import has_agent
     newest = ctx.settings_agent_version()
     with ctx.session_factory() as s:
         hosts = s.scalars(select(System).where(System.status == "active").order_by(System.name)).all()
         return {
             "agent_version": newest,
             "agent_outdated": [{"id": h.id, "name": h.name, "version": h.agent_version} for h in hosts
-                               if _version(h.agent_version) < _version(newest)],
+                               if has_agent(h) and version_tuple(h.agent_version) < version_tuple(newest)],
             "security": [{"id": h.id, "name": h.name, "count": h.security_updates_count} for h in hosts
                          if h.security_updates_count > 0],
         }

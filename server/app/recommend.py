@@ -5,7 +5,7 @@ des Pakets, Image oder Compose-Dienst aus dem Fund; nie Pfade oder Eigenheiten e
 import json
 import re
 
-from .earlywarning import PACKAGE_MANAGERS, PORTAINER_DIR, UPGRADE, purge_kernels
+from .osinfo import PACKAGE_MANAGERS, PORTAINER_DIR, UPGRADE, purge_kernels
 
 KERNEL = re.compile(r"^linux-(image|modules|headers|tools)")
 APPLIANCE_TEXT = {

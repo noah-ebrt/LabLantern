@@ -202,30 +202,14 @@ SERVER_PACKAGES = {"bind9": {"bind9"}, "bind": {"bind"}, "samba": {"samba"}, "ap
 # Server, um die ein Image gebaut ist: Meldungen nennen nginx, nicht das Image darum. curl, glibc oder openssl stecken
 # in fast jedem Image und wären als Stichwort je Image nur Rauschen; die prüfen Grype und OSV
 BUNDLED_SERVERS = {"nginx", *SERVER_PACKAGES}
-# Portainer legt Stacks in seinem eigenen Volume ab; den Pfad gibt es auf dem Host nicht
-PORTAINER_DIR = re.compile(r"^/data/compose/\d+$")
+from .osinfo import PACKAGE_MANAGERS, PORTAINER_DIR, UPGRADE, purge_kernels  # noqa: F401 (re-exported)
 # Distributionsbauten tragen Sicherheitsfixes zurück, ohne die Upstream-Version zu ändern: kein Versionsvergleich
 BACKPORTED = re.compile(r"ubuntu\d|[+~]deb\d|\+rp[it]\d|\.el\d|\.fc\d")
-PACKAGE_MANAGERS = {"ubuntu": "apt", "debian": "apt", "raspbian": "apt", "fedora": "dnf", "rhel": "dnf",
-                    "rocky": "dnf", "almalinux": "dnf", "centos": "dnf", "alpine": "apk"}
-UPGRADE = {   # (Paket, Betriebssystem, Kernel)
-    "apt": ("sudo apt update && sudo apt install --only-upgrade {pkgs}", "sudo apt update && sudo apt full-upgrade",
-            "sudo apt update && sudo apt full-upgrade && sudo reboot"),
-    "dnf": ("sudo dnf upgrade --refresh {pkgs}", "sudo dnf upgrade --refresh",
-            "sudo dnf upgrade --refresh kernel && sudo reboot"),
-    "apk": ("apk upgrade {pkgs}", "apk upgrade", "apk upgrade && reboot"),
-}
-
-
-def purge_kernels(versions) -> str:
-    """apt-Befehl, der alle Pakete der genannten Kernel-Versionen entfernt (z. B. 6.8.0-146). autoremove reicht
-    nicht: apt behält neben dem laufenden absichtlich den vorherigen Kernel als Rückfallebene."""
-    patterns = " ".join(f"'*{v}*'" for v in sorted(versions))
-    return "sudo apt-get purge $(dpkg-query -W -f='${Package}\\n' " + patterns + ")"
-
 
 SEVERITY_LABEL = {"hoch": "HIGH", "mittel": "MEDIUM", "info": "INFO"}
 _lock = threading.Lock()
+_miss_lock = threading.Lock()
+_nvd_lock = threading.Lock()
 
 IMPACTS = ("remote_code_execution", "privilege_escalation", "authentication_bypass", "information_disclosure",
            "denial_of_service", "other")
@@ -441,6 +425,7 @@ def watched_packages(sbom: Path) -> dict[str, dict]:
 
 
 _bundled: dict[tuple, dict] = {}
+_BUNDLED_MAX = 256
 
 
 def bundled_servers(sbom: Path) -> dict[str, dict]:
@@ -451,6 +436,8 @@ def bundled_servers(sbom: Path) -> dict[str, dict]:
     except OSError:
         return {}
     if key not in _bundled:
+        if len(_bundled) >= _BUNDLED_MAX:
+            _bundled.pop(next(iter(_bundled)))
         _bundled[key] = {src: pkg for src, pkg in watched_packages(sbom).items() if src in BUNDLED_SERVERS}
     return _bundled[key]
 
@@ -1261,10 +1248,11 @@ _nvd_last = 0.0
 def fetch_nvd(cve: str) -> dict:
     """Ein CVE-Datensatz der NVD (API 2.0), gedrosselt. Es geht nur die CVE-Nummer hinaus, nie das Inventar."""
     global _nvd_last
-    wait = _nvd_last + NVD_PAUSE - time.monotonic()
-    if wait > 0:
-        time.sleep(wait)
-    _nvd_last = time.monotonic()
+    with _nvd_lock:
+        wait = _nvd_last + NVD_PAUSE - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _nvd_last = time.monotonic()
     req = urllib.request.Request(NVD_URL + cve, headers={"User-Agent": "lablantern", "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310 (feste https-URL)
@@ -1768,6 +1756,15 @@ def miss_due(s, now: float | None = None) -> bool:
 def run_miss_check(ctx: Context, fetch=fetch_feed, advisories=fetch_ghsa) -> dict:
     """KEV und GitHub-Advisories holen, abgleichen, speichern; bei Lücken eine Nachricht. Fehler einer Quelle stehen
     im Ergebnis, die andere zählt trotzdem."""
+    if not _miss_lock.acquire(blocking=False):
+        return {"busy": True}
+    try:
+        return _run_miss_check_body(ctx, fetch, advisories)
+    finally:
+        _miss_lock.release()
+
+
+def _run_miss_check_body(ctx: Context, fetch=fetch_feed, advisories=fetch_ghsa) -> dict:
     now = time.time()
     errors, kev, ghsa = {}, [], []
     try:
@@ -1958,7 +1955,8 @@ def _row(w: EarlyWarning) -> dict:
             "matched": [{"product": p["product"], "version": p["version"], "system": p["system"]} for p in matched],
             "affected": [{"confirmed": True, **a} for a in json.loads(w.affected)],
             "actions": json.loads(w.actions or "[]"), "mitigations": (result or {}).get("mitigations", []),
-            "verified": bool((stored.get("verified") or {}).get("model")),
+            "verified": bool((stored.get("verified") or {}).get("source") in ("ai", "nvd")
+                             or (stored.get("verified") or {}).get("model")),
             "verify_skipped": (stored.get("verified") or {}).get("source") == "skipped",
             "retryable": w.status == "unklar" and "error" in stored,   # nur ein KI-Fehler kann ein neuer Versuch lösen
             "notified_at": w.notified_at.isoformat() if w.notified_at else None, "duplicate_of": w.duplicate_of,
@@ -2013,10 +2011,12 @@ def build_earlywarning_router(ctx: Context, guards: Guards) -> APIRouter:
 
     @router.put("/early-warnings/config")
     def write_config(body: FeedsIn, found=Depends(guards.require_admin)):
+        from .util import validate_outbound_url
         feeds = [u.strip() for u in body.feeds if u.strip()]
-        bad = [u for u in feeds if not re.match(r"^https://[^\s]{4,500}$", u)]
+        bad = [u for u in feeds if not re.match(r"^https://[^\s]{4,500}$", u)
+               or validate_outbound_url(u, allow_http=False, allow_private=False)]
         if bad:
-            raise HTTPException(422, f"Feeds must be https URLs: {bad[0][:80]}")
+            raise HTTPException(422, f"Feeds must be public https URLs: {bad[0][:80]}")
         products = []
         for p in body.products:
             name = str(p.get("name", "")).strip()[:100]

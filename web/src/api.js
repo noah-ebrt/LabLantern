@@ -1,7 +1,12 @@
 let csrf = null
+let unauthorizedHandler = null
 
 export function setCsrf(token) {
   csrf = token
+}
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = fn
 }
 
 export class ApiError extends Error {
@@ -39,7 +44,12 @@ async function request(method, url, body, withTotal = false) {
   } catch {
     /* leere or nicht-JSON-Antwort */
   }
-  if (!res.ok) throw new ApiError(res.status, messageFrom(res.status, data))
+  if (!res.ok) {
+    if (res.status === 401 && unauthorizedHandler && !url.startsWith('/api/login') && !url.startsWith('/api/setup')) {
+      unauthorizedHandler()
+    }
+    throw new ApiError(res.status, messageFrom(res.status, data))
+  }
   return withTotal ? { items: data, total: Number(res.headers.get('X-Total-Count') ?? data?.length ?? 0) } : data
 }
 

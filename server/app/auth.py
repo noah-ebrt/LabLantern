@@ -2,7 +2,8 @@ import hashlib
 import hmac
 import io
 import secrets
-from collections import defaultdict, deque
+import threading
+from collections import deque
 from typing import Callable
 
 import pyotp
@@ -74,26 +75,41 @@ class RateLimiter:
         self._clock = clock
         self._max = max_failures
         self._window = window
-        self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+        self._failures: dict[str, deque[float]] = {}
 
-    def _prune(self, key: str) -> deque[float]:
-        q = self._failures[key]
+    def _prune(self, key: str) -> deque[float] | None:
+        q = self._failures.get(key)
+        if q is None:
+            return None
         cutoff = self._clock() - self._window
         while q and q[0] <= cutoff:
             q.popleft()
+        if not q:
+            self._failures.pop(key, None)
+            return None
         return q
 
     def blocked(self, key: str) -> bool:
-        return len(self._prune(key)) >= self._max
+        with self._lock:
+            q = self._prune(key)
+            return q is not None and len(q) >= self._max
 
     def retry_after(self, key: str) -> int:
-        q = self._prune(key)
-        if len(q) < self._max:
-            return 0
-        return max(1, int(q[0] + self._window - self._clock()))
+        with self._lock:
+            q = self._prune(key)
+            if q is None or len(q) < self._max:
+                return 0
+            return max(1, int(q[0] + self._window - self._clock()))
 
     def fail(self, key: str) -> None:
-        self._prune(key).append(self._clock())
+        with self._lock:
+            q = self._prune(key)
+            if q is None:
+                q = deque()
+                self._failures[key] = q
+            q.append(self._clock())
 
     def reset(self, key: str) -> None:
-        self._failures.pop(key, None)
+        with self._lock:
+            self._failures.pop(key, None)

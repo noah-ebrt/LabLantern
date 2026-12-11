@@ -55,7 +55,6 @@ type ContainerInfo struct {
 	Created     string            `json:"created,omitempty"`
 	State       string            `json:"state,omitempty"`
 	Runtime     string            `json:"runtime,omitempty"` // docker | podman (ab 0.17)
-	Socket      string            `json:"-"`                 // für die SBOM: welcher Socket das Image hat
 }
 
 type PackageInfo struct {
@@ -169,14 +168,33 @@ func Collect(env Env, agentVersion string) *HostReport {
 	osInfo(env, r)
 	r.Kernel = kernel(env)
 	r.RebootRequired = env.Exists("/var/run/reboot-required")
+	if !r.RebootRequired && lookPath(env, "needs-restarting") {
+		if _, err := env.Run("needs-restarting", "-r"); err != nil && strings.HasSuffix(err.Error(), "exit status 1") {
+			r.RebootRequired = true
+		}
+	}
 	collectPackages(env, r)
 	collectSecurityUpdates(env, r)
 	collectContainers(env, r)
-	collectStorage(env, r)
-	collectHardware(env, r)
-	collectStats(env, r)
+	isVirtual := virtualized(env)
+	mem := meminfo(readText(env, "/proc/meminfo"))
+	collectStorageWithVirt(env, r, isVirtual)
+	collectHardwareWith(env, r, isVirtual, mem)
+	collectStatsWith(env, r, mem)
 	return r
 }
+
+// CollectContainers collects only the current container inventory (used by SBOM-only collector jobs).
+func CollectContainers(env Env) []ContainerInfo {
+	r := &HostReport{Containers: []ContainerInfo{}, CollectionErrors: map[string]string{}}
+	collectContainers(env, r)
+	return r.Containers
+}
+
+var (
+	osIDDrop      = regexp.MustCompile(`[^a-z0-9._-]`)
+	osVersionDrop = regexp.MustCompile(`[^A-Za-z0-9._-]`)
+)
 
 func osInfo(env Env, r *HostReport) {
 	data, err := env.ReadFile("/etc/os-release")
@@ -193,11 +211,11 @@ func osInfo(env Env, r *HostReport) {
 		v = strings.Trim(v, "\"'")
 		switch k {
 		case "ID":
-			r.OSID = strings.ToLower(v)
+			r.OSID = clip(osIDDrop.ReplaceAllString(strings.ToLower(v), ""), 40)
 		case "VERSION_ID":
-			r.OSVersionID = v
+			r.OSVersionID = clip(osVersionDrop.ReplaceAllString(v, ""), 40)
 		case "PRETTY_NAME":
-			r.OSName = v
+			r.OSName = clip(v, 200)
 		}
 	}
 	if r.OSID == "" {
@@ -304,6 +322,42 @@ func aptSecurityUpdates(env Env) (list []UpdateInfo, n int, ok bool) {
 	return list, n, true
 }
 
+// rpmSecurityUpdates: pending security updates from local dnf/yum cache (no network required).
+func rpmSecurityUpdates(env Env) (list []UpdateInfo, n int, ok bool) {
+	var tool string
+	var args []string
+	switch {
+	case lookPath(env, "dnf"):
+		tool, args = "dnf", []string{"-q", "-C", "updateinfo", "list", "--updates", "security"}
+	case lookPath(env, "yum"):
+		tool, args = "yum", []string{"-q", "-C", "updateinfo", "list", "security"}
+	default:
+		return nil, 0, false
+	}
+	out, err := env.Run(tool, args...)
+	if err != nil {
+		return nil, 0, false
+	}
+	list = []UpdateInfo{}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 || !strings.Contains(strings.ToLower(f[1]), "sec") {
+			continue
+		}
+		pkg := f[2]
+		if seen[pkg] {
+			continue
+		}
+		seen[pkg] = true
+		n++
+		if len(list) < maxUpdates {
+			list = append(list, UpdateInfo{Name: clip(pkg, 200), To: clip(f[0], 100)})
+		}
+	}
+	return list, n, true
+}
+
 func collectSecurityUpdates(env Env, r *HostReport) {
 	list, n, listed := aptSecurityUpdates(env)
 	r.SecurityUpdates = list
@@ -323,8 +377,13 @@ func collectSecurityUpdates(env Env, r *HostReport) {
 		r.SecurityUpdatesCount = n
 		return
 	}
+	if rpmList, rpmN, rpmOK := rpmSecurityUpdates(env); rpmOK {
+		r.SecurityUpdates = rpmList
+		r.SecurityUpdatesCount = rpmN
+		return
+	}
 	r.SecurityUpdatesKnown = false
-	r.CollectionErrors["security_updates"] = "security updates could not be determined (neither apt-check nor apt-get usable)"
+	r.CollectionErrors["security_updates"] = "security updates could not be determined (neither apt-check, apt-get, nor dnf/yum usable)"
 }
 
 type dockerContainer struct {
@@ -413,7 +472,7 @@ func collectContainers(env Env, r *HostReport) {
 	seen := map[string]bool{}  // Container-IDs: der podman-docker-Shim zeigt dieselben Container zweimal
 	names := map[string]bool{} // Docker-Namen bleiben, Podman weicht bei Gleichheit auf "podman:<name>" aus
 	var errs []string
-	add := func(raw []dockerContainer, digests map[string][]string, rt, socket string) {
+	add := func(raw []dockerContainer, digests map[string][]string, rt string) {
 		for _, c := range raw {
 			if seen[c.ID] {
 				continue
@@ -437,14 +496,14 @@ func collectContainers(env Env, r *HostReport) {
 			}
 			r.Containers = append(r.Containers, ContainerInfo{
 				ID: id, Name: name, Image: c.Image, ImageID: c.ImageID, RepoDigests: digests[c.ImageID],
-				Ports: ports, Labels: safeLabels(c.Labels), State: c.State, Runtime: rt, Socket: socket,
+				Ports: ports, Labels: safeLabels(c.Labels), State: c.State, Runtime: rt,
 				Created: time.Unix(c.Created, 0).UTC().Format(time.RFC3339),
 			})
 		}
 	}
 
 	if raw, digests, err := queryContainers(env.DockerGet, "Docker"); err == nil {
-		add(raw, digests, "docker", dockerSocket)
+		add(raw, digests, "docker")
 	} else if !errors.Is(err, ErrNoDocker) {
 		errs = append(errs, err.Error())
 	}
@@ -462,7 +521,7 @@ func collectContainers(env Env, r *HostReport) {
 				errs = append(errs, err.Error())
 				continue
 			}
-			add(raw, digests, "podman", sock)
+			add(raw, digests, "podman")
 		}
 		if podman == 0 && podmanInstalled(env.Exists) {
 			errs = append(errs, podmanNoSocket)

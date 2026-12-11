@@ -16,7 +16,7 @@ DOH = "https://cloudflare-dns.com/dns-query"
 OVERRIDES_KEY = "exposure_overrides"
 LOCAL_SUFFIXES = (".lan", ".home.arpa", ".local", ".internal")
 CHECK_FAILED = "public DNS check failed"
-NXDOMAIN, SERVFAIL = 3, 2
+NXDOMAIN = 3
 Verdict = Literal["public", "lan", "unknown"]
 
 

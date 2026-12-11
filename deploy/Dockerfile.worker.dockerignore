@@ -1,0 +1,8 @@
+*
+!server/app/__init__.py
+!server/app/worker.py
+!server/app/canary.py
+!server/app/rules.py
+!server/app/scanner.py
+!canary
+!canary/**

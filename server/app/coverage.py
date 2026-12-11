@@ -6,8 +6,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .containers import container_check
-from .earlywarning import PACKAGE_MANAGERS, UPGRADE
+from .osinfo import PACKAGE_MANAGERS, UPGRADE
 from .models import Finding, ImageSbom, ScanRun, System, SystemScanResult
+from .util import safe_json_loads
 
 AGENT_STALE_HOURS = 24.0
 SCAN_MAX_AGE_HOURS = 36.0
@@ -25,7 +26,7 @@ SCANNER_SOURCES = ("grype", "osv", "both")
 def security_updates(sys: System) -> tuple[str, str]:
     """(Detail, Befehl) für ausstehende Sicherheitsupdates. Die Pakete nennt der Agent ab 0.15; nennt er alle, gilt
     der Befehl genau für sie, sonst das ganze System."""
-    inv = json.loads(sys.inventory_json or "{}")
+    inv = safe_json_loads(sys.inventory_json)
     n, pkgs = sys.security_updates_count, inv.get("security_updates") or []
     if not n:
         return "0 pending", ""
@@ -83,7 +84,7 @@ def _image_check(session, sys, last, stale, stale_detail, image_has_sbom):
 
 def protection_check(sys: System) -> tuple[str, str]:
     """Virenschutz und Firewall eines Windows-Hosts. Ein Fund geht vor; nicht lesbar ist ein Fehler, nie ok."""
-    p = json.loads(sys.inventory_json or "{}").get("protection")
+    p = safe_json_loads(sys.inventory_json).get("protection")
     if not p:
         return ("na", "this agent version does not report it: update the agent")
     name, age = p.get("antivirus_name") or "antivirus", p.get("signature_age_days")
@@ -112,7 +113,7 @@ def protection_check(sys: System) -> tuple[str, str]:
 def driver_check(sys: System) -> tuple[str, str]:
     """Treiber- und Firmware-Updates, die die Plattform selbst anbietet (Windows Update, fwupd). Ohne Quelle nicht
     prüfbar: "keine angeboten" hieße sonst "aktuell"."""
-    hw = json.loads(sys.inventory_json or "{}").get("hardware")
+    hw = safe_json_loads(sys.inventory_json).get("hardware")
     if not hw:
         return ("na", "this agent version does not report it: update the agent")
     source = UPDATE_SOURCES.get(hw.get("updates_source") or "")
@@ -131,7 +132,7 @@ def driver_check(sys: System) -> tuple[str, str]:
 
 def cpu_check(sys: System) -> tuple[str, str]:
     """CPU-Lücken (Spectre, Downfall …), wie der Linux-Kernel sie meldet: "Vulnerable" heißt ohne Schutz."""
-    hw = json.loads(sys.inventory_json or "{}").get("hardware")
+    hw = safe_json_loads(sys.inventory_json).get("hardware")
     if not hw:
         return ("na", "this agent version does not report it: update the agent")
     flaws = hw.get("cpu_flaws") or {}
@@ -148,7 +149,7 @@ def _collector_checks(session, sys, last, stale, stale_detail, image_has_sbom, c
     """Collector-Geräte (PLAN-extensions C): bewertet wird nur, was der Report hergibt, der Rest ist n/a."""
     from .scanrun import system_images
 
-    inv = json.loads(sys.inventory_json or "{}")
+    inv = safe_json_loads(sys.inventory_json)
     na = ("na", "not reported by the collector")
     if not stale and cve[0] != "fehler":
         ecosystems = (inv.get("collector") or {}).get("ecosystems") or {}
@@ -279,11 +280,11 @@ def calculate_coverage_matrix(session: Session, now: datetime | None = None, sbo
         elif scan_age is not None and scan_age > SCAN_MAX_AGE_HOURS:
             cve = ("fehler", f"last scan {scan_age} h ago (limit {SCAN_MAX_AGE_HOURS:g} h)")
         else:
-            bad = session.scalars(select(Finding).where(
+            bad = session.scalar(select(func.count(Finding.id)).where(
                 Finding.system_id == sys.id, Finding.status == "open", Finding.target == "host",
                 Finding.source.in_(SCANNER_SOURCES),
-                Finding.severity.in_(("kritisch", "hoch")))).all()
-            cve = ("fund" if bad else "ok", f"{len(bad)} critical/high")
+                Finding.severity.in_(("kritisch", "hoch")))) or 0
+            cve = ("fund" if bad else "ok", f"{bad} critical/high")
 
         images = _image_check(session, sys, last, stale, stale_detail, image_has_sbom)
         if sys.host_type == "windows" and not stale:   # sammelt keine Container: nicht geprüft ist nicht "ok"

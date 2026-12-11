@@ -20,7 +20,11 @@ const wrongHost = computed(() => info.value?.rp_id && here.hostname !== info.val
 const rpUrl = computed(() => `https://${info.value?.rp_id}${here.port ? ':' + here.port : ''}${here.pathname}`)
 
 async function load() {
-  info.value = await api.get('/api/passkeys')
+  try {
+    info.value = await api.get('/api/passkeys')
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 
 async function run(fn, ok) {

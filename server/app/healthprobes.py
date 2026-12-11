@@ -328,7 +328,10 @@ def probe_dns(spec: ProbeSpec) -> ProbeResult:
         sock.sendto(packet, addr)
         deadline = t0 + spec.timeout
         while True:
-            sock.settimeout(max(0.01, deadline - time.monotonic()))
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return ProbeResult(False, error="no DNS answer")
+            sock.settimeout(left)
             try:
                 data = sock.recv(4096)
             except socket.timeout:

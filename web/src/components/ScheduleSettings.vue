@@ -19,13 +19,17 @@ const saving = ref(false)
 const short = reactive({ enabled: true, hours: 12, choices: [2, 3, 4, 6, 8, 12], agent_report_minutes: 55 })
 
 async function load() {
-  const s = await api.get('/api/settings/schedule')
-  form.enabled = s.enabled
-  form.time = s.time
-  form.timezone = savedTz.value = s.timezone || 'UTC'
-  clock.timeZone = savedTz.value
-  nextRun.value = s.next_run
-  Object.assign(short, await api.get('/api/settings/short-schedule').catch(() => ({})))
+  try {
+    const s = await api.get('/api/settings/schedule')
+    form.enabled = s.enabled
+    form.time = s.time
+    form.timezone = savedTz.value = s.timezone || 'UTC'
+    clock.timeZone = savedTz.value
+    nextRun.value = s.next_run
+    Object.assign(short, await api.get('/api/settings/short-schedule').catch(() => ({})))
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 
 async function save() {

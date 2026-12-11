@@ -25,6 +25,7 @@ const PLACEHOLDER = {
 const state = ref(null)
 const form = reactive({ heartbeat_url: '', run_url: '', short_url: '' })
 const config = reactive({ provider: 'healthchecks', heartbeat_minutes: 5 })
+const savedConfig = ref(null)
 const editing = reactive({})
 const open = ref(false)
 const message = ref(null)
@@ -32,13 +33,21 @@ const busy = ref(false)
 const schedule = ref({ enabled: true, time: '03:00', timezone: 'UTC' })
 const short = ref({ enabled: true, hours: 12, hours_of_day: [15] })
 
-async function load() {
-  const [w, sch, sh] = await Promise.all([api.get('/api/settings/watchdog'), api.get('/api/settings/schedule').catch(() => null),
-    api.get('/api/settings/short-schedule').catch(() => null)])
-  state.value = w
-  if (w.config) Object.assign(config, w.config)
-  if (sch) schedule.value = sch
-  if (sh) short.value = sh
+async function load(forceConfig = false) {
+  try {
+    const [w, sch, sh] = await Promise.all([api.get('/api/settings/watchdog'), api.get('/api/settings/schedule').catch(() => null),
+      api.get('/api/settings/short-schedule').catch(() => null)])
+    state.value = w
+    const isDirty = savedConfig.value && (config.provider !== savedConfig.value.provider || config.heartbeat_minutes !== savedConfig.value.heartbeat_minutes)
+    if (w.config && (forceConfig || !isDirty)) {
+      Object.assign(config, w.config)
+      savedConfig.value = { ...w.config }
+    }
+    if (sch) schedule.value = sch
+    if (sh) short.value = sh
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 
 const anySet = computed(() => ['heartbeat', 'run', 'short'].some((k) => state.value?.[k]?.set))
@@ -79,7 +88,7 @@ async function save() {
       short_url: form.short_url || null })
     Object.assign(form, { heartbeat_url: '', run_url: '', short_url: '' })
     for (const k of Object.keys(editing)) delete editing[k]
-    await load()
+    await load(true)
     if (!anySet.value) {
       message.value = { kind: 'ok', text: 'Saved.' }
       return
@@ -89,7 +98,7 @@ async function save() {
     message.value = bad.length
       ? { kind: 'error', text: `Saved, but the test ping failed: ${bad.map(([k, v]) => `${k}: ${v.error}`).join('; ')}` }
       : { kind: 'ok', text: 'Saved. Test ping delivered.' }
-    await load()
+    await load(true)
   } catch (e) {
     message.value = { kind: 'error', text: e.message }
   } finally {
@@ -99,8 +108,16 @@ async function save() {
 
 async function remove(kind) {
   if (!confirm('Remove this ping URL? LabLantern then stops pinging this check, and the monitor will alert once it is overdue.')) return
-  await api.put('/api/settings/watchdog', { clear: [kind] })
-  await load()
+  busy.value = true
+  message.value = null
+  try {
+    await api.put('/api/settings/watchdog', { clear: [kind] })
+    await load(true)
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  } finally {
+    busy.value = false
+  }
 }
 
 const health = computed(() => {
@@ -113,8 +130,8 @@ const health = computed(() => {
   return missing ? { tone: 'warning', text: 'Partly set up', target: `set-wd-${missing}` } : { tone: 'ok', text: 'Active' }
 })
 
-onMounted(load)
-useLive(['settings'], load)
+onMounted(() => load(true))
+useLive(['settings'], () => load(false))
 </script>
 
 <template>

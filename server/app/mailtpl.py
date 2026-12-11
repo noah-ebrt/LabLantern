@@ -18,8 +18,6 @@ SEV_LABEL = {"kritisch": "Critical", "hoch": "High", "mittel": "Medium", "info":
 CHECK_NAMES = {"paket_cve": "Package CVEs", "sicherheitsupdates": "Security updates", "reboot": "Reboot",
                "container": "Containers", "images": "Container images", "versionen": "Versions",
                "schutz": "Protection", "treiber": "Drivers & firmware", "cpu": "CPU flaws"}
-CHECK_STATUS = {"fund": ("Finding", WARN), "fehler": ("Error", CRIT), "offen": ("Queued", MUTED),
-                "excluded": ("Excluded", MUTED)}
 
 
 def _mix(color: str, pct: float, base: str = SURFACE) -> str:
@@ -46,10 +44,6 @@ def link(url: str, text: str, color: str = TEXT) -> str:
         return e(text)
     return (f'<a href="{e(url)}" style="color:{color};text-decoration:underline;'
             f'text-decoration-color:{_mix("#ffffff", 25)};text-underline-offset:3px">{e(text)}</a>')
-
-
-def code(text: str) -> str:
-    return f'<span style="font-family:{MONO};font-size:12.5px">{e(text)}</span>'
 
 
 # --- Rahmen und Bausteine ----------------------------------------------------------------------------------------
@@ -369,8 +363,6 @@ NOTICE_TONES = {"outage": ("Outage", CRIT), "service": ("Problem", WARN), "cover
                 "alert": ("Alert", CRIT), "early_warning": ("Early warning", HIGH), "report": ("Report", INFO)}
 ROW_PILL = {"outage": ("DOWN", CRIT), "service": ("PROBLEM", WARN), "coverage": ("GAP", WARN)}
 GOOD_NEWS = ("recovered", "works again", "back up")
-EVENT_LABELS = {"report": "Scan report", "alert": "Scan alert", "outage": "Outage", "early_warning": "Early warning",
-                "service": "LabLantern problem", "coverage": "Coverage check"}
 
 
 def _row_pill(kind: str, text: str) -> str:

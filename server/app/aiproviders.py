@@ -76,17 +76,22 @@ def _configured(ctx: Context, pid: str) -> bool:
 
 
 def _make(ctx: Context, pid: str) -> Provider | None:
-    if not _configured(ctx, pid):
-        return None
     if pid == "anthropic":
+        if not ctx.secrets.meta(CLAUDE_SECRET)["set"]:
+            return None
         key = ctx.secrets.get(CLAUDE_SECRET)
         return AnthropicProvider(make_client(ctx.settings.anthropic_base_url, key, ctx.claude_factory))
     if pid == "openai":
+        if not ctx.secrets.meta(OPENAI_SECRET)["set"]:
+            return None
         key = ctx.secrets.get(OPENAI_SECRET)
         return OpenAIProvider(make_openai_client(OPENAI_BASE, key, ctx.openai_factory), "openai", "OpenAI", False)
+    entry = _compat_entry(ctx)
+    if entry is None or not ctx.secrets.meta(COMPAT_URL_SECRET)["set"]:
+        return None
     url = ctx.secrets.get(COMPAT_URL_SECRET)
     return OpenAIProvider(make_openai_client(url, ctx.secrets.get(COMPAT_KEY_SECRET), ctx.openai_factory),
-                          COMPAT_ID, _compat_entry(ctx)["name"], True)
+                          COMPAT_ID, entry["name"], True)
 
 
 def providers(ctx: Context) -> dict[str, Provider]:

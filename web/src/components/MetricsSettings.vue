@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { fmtStamp } from '../time.js'
+import { useClipboard } from '../composables/useClipboard.js'
 import Icon from './Icon.vue'
 import SettingsCard from './SettingsCard.vue'
 import SettingsEntry from './SettingsEntry.vue'
@@ -10,13 +11,17 @@ import SettingsList from './SettingsList.vue'
 // /metrics für Prometheus (optional). Das Token gibt es genau einmal zu sehen; danach liegt nur sein Hash vor.
 const state = ref(null)
 const token = ref('')
-const copied = ref(false)
+const { copied, copy: copyClip } = useClipboard(2500)
 const busy = ref(false)
 const message = ref(null)
 const endpoint = `${window.location.origin}/metrics`
 
 async function load() {
-  state.value = await api.get('/api/settings/metrics')
+  try {
+    state.value = await api.get('/api/settings/metrics')
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 
 async function create() {
@@ -35,9 +40,17 @@ async function create() {
 
 async function disable() {
   if (!confirm('Turn the metrics endpoint off? Prometheus scrapes then get 404.')) return
-  await api.del('/api/settings/metrics')
-  token.value = ''
-  await load()
+  busy.value = true
+  message.value = null
+  try {
+    await api.del('/api/settings/metrics')
+    token.value = ''
+    await load()
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  } finally {
+    busy.value = false
+  }
 }
 
 const scrape = computed(() => `- job_name: lablantern
@@ -51,11 +64,8 @@ const scrape = computed(() => `- job_name: lablantern
     - targets: ['${window.location.host}']`)
 
 async function copy() {
-  try {
-    await navigator.clipboard.writeText(scrape.value)
-    copied.value = true
-    setTimeout(() => (copied.value = false), 2500)
-  } catch {
+  const ok = await copyClip(scrape.value, true)
+  if (!ok) {
     message.value = { kind: 'error', text: 'Copying needs a secure context – select the text and copy it by hand.' }
   }
 }

@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { signedCommand } from '../commands.js'
+import { ACTION_LABELS } from '../labels.js'
 import { useLive } from '../live.js'
 import { diskLabel, fmtBytes } from '../storage.js'
 import { fmtClockSec, hoursSince, timeAgo } from '../time.js'
@@ -102,7 +103,6 @@ function commandLabel(c) {
   return QUERIES.find((q) => q.id === c.params?.name)?.label || c.params?.name
 }
 
-const ACTION_LABELS = { update_agent: 'Updating…', reboot: 'Rebooting…', uninstall: 'Removing…' }
 const busy = (s) => !!s?.pending_action
 const busyLabel = (s) => ACTION_LABELS[s?.pending_action] || ''
 
@@ -163,9 +163,13 @@ async function sendSigned(type) {
 
 onMounted(async () => {
   try {
-    await Promise.all([refresh(), loadCommands()])
-    update.value = await api.get('/api/systems/agent-update').catch(() => null)
-    const v = await api.get('/api/versions').catch(() => null)
+    const [, , upd, v] = await Promise.all([
+      refresh(),
+      loadCommands(),
+      api.get('/api/systems/agent-update').catch(() => null),
+      api.get('/api/versions').catch(() => null),
+    ])
+    update.value = upd
     versions.value = v?.systems?.[String(props.systemId)] || null
   } finally {
     loading.value = false

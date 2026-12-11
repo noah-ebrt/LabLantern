@@ -53,14 +53,18 @@ func virtualized(env Env) bool {
 }
 
 func collectStorage(env Env, r *HostReport) {
-	if !lookPath(env, "lsblk") || virtualized(env) {
+	collectStorageWithVirt(env, r, virtualized(env))
+}
+
+func collectStorageWithVirt(env Env, r *HostReport, isVirtual bool) {
+	if !lookPath(env, "lsblk") || isVirtual {
 		return
 	}
 	st := &Storage{Pools: []StoragePool{}, Disks: []StorageDisk{}}
 	r.Storage = st
 	out, err := env.Run("lsblk", "-J", "-b", "-d", "-o", "NAME,MODEL,SERIAL,SIZE,ROTA,TRAN,TYPE")
 	if err != nil {
-		st.Error = "lsblk failed: " + err.Error()
+		st.Error = clip("lsblk failed: "+err.Error(), 300)
 		return
 	}
 	st.Disks = parseLsblk(out)
@@ -134,7 +138,7 @@ func parseLsblk(out []byte) []StorageDisk {
 			kind = "ssd"
 		}
 		disks = append(disks, StorageDisk{Name: name, Model: strings.TrimSpace(model), Serial: strings.TrimSpace(serial),
-			Size: flexInt(d["size"]), Type: kind})
+			Size: max(flexInt(d["size"]), 0), Type: kind})
 	}
 	return disks
 }
@@ -157,7 +161,7 @@ func owner(dev string, byName map[string]*StorageDisk) *StorageDisk {
 func zfsPools(env Env, st *Storage, byName map[string]*StorageDisk) {
 	out, err := env.Run("zpool", "list", "-H", "-p", "-o", "name,size,alloc,health")
 	if err != nil {
-		st.Error = "zpool list failed: " + err.Error()
+		st.Error = clip("zpool list failed: "+err.Error(), 300)
 		return
 	}
 	pools := map[string]*StoragePool{}
@@ -169,7 +173,7 @@ func zfsPools(env Env, st *Storage, byName map[string]*StorageDisk) {
 		}
 		size, _ := strconv.ParseInt(f[1], 10, 64)
 		alloc, _ := strconv.ParseInt(f[2], 10, 64)
-		pools[f[0]] = &StoragePool{Name: f[0], Kind: "ZFS pool", Status: f[3], Size: size, Alloc: alloc, Vdevs: []string{}, Disks: []string{}}
+		pools[f[0]] = &StoragePool{Name: f[0], Kind: "ZFS pool", Status: f[3], Size: max(size, 0), Alloc: max(alloc, 0), Vdevs: []string{}, Disks: []string{}}
 		order = append(order, f[0])
 	}
 	if status, err := env.Run("zpool", "status", "-P", "-L"); err == nil {
@@ -282,10 +286,12 @@ func parseMdstat(text string, byName map[string]*StorageDisk) []StoragePool {
 			next := strings.Fields(lines[i+1])
 			if len(next) > 1 && next[1] == "blocks" {
 				blocks, _ := strconv.ParseInt(next[0], 10, 64)
-				p.Size = blocks * 1024
+				p.Size = max(blocks, 0) * 1024
 			}
-			if last := next[len(next)-1:]; len(last) == 1 && strings.HasPrefix(last[0], "[") && strings.Contains(last[0], "_") {
-				p.Status = "degraded"
+			if len(next) > 0 {
+				if last := next[len(next)-1]; strings.HasPrefix(last, "[") && strings.Contains(last, "_") {
+					p.Status = "degraded"
+				}
 			}
 		}
 		for _, m := range members {
@@ -329,7 +335,7 @@ func smart(env Env, d *StorageDisk) {
 			d.Smart = "PASSED"
 		}
 	}
-	if doc.Temperature != nil && doc.Temperature.Current > 0 {
+	if doc.Temperature != nil && doc.Temperature.Current > 0 && doc.Temperature.Current <= 200 {
 		t := doc.Temperature.Current
 		d.Temp = &t
 	}

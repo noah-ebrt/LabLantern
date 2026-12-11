@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { fmtStamp, timeAgo } from '../time.js'
+import { useClipboard } from '../composables/useClipboard.js'
 import Icon from './Icon.vue'
 import SettingsCard from './SettingsCard.vue'
 import SettingsEntry from './SettingsEntry.vue'
@@ -24,11 +25,15 @@ const hookBeat = ref(0)
 const editing = ref(null)   // Webhook, der gerade geändert wird; URL leer lassen behält sie
 // Geheimnis direkt nach dem Anlegen, nur bis zum Neuladen sichtbar: { kind: 'token' | 'webhook', name, value }
 const fresh = ref(null)
-const copied = ref(false)
+const { copied, copy: copyClip } = useClipboard(2500)
 const message = ref(null)
 
 async function load() {
-  ;[tokens.value, hooks.value] = await Promise.all([api.get('/api/health/tokens'), api.get('/api/health/webhooks')])
+  try {
+    ;[tokens.value, hooks.value] = await Promise.all([api.get('/api/health/tokens'), api.get('/api/health/webhooks')])
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 async function attempt(fn) {
   message.value = null
@@ -76,15 +81,19 @@ const testHook = (w) => attempt(async () => {
   message.value = r.ok ? { kind: 'ok', text: `Test sent to ${w.name}.` } : { kind: 'error', text: `${w.name}: ${r.error}` }
   await load()
 })
-async function revoke(t) {
+function revoke(t) {
   if (!confirm(`Revoke the token “${t.name}”? Devices using it get 401 from then on.`)) return
-  await api.del(`/api/health/tokens/${t.id}`)
-  await load()
+  return attempt(async () => {
+    await api.del(`/api/health/tokens/${t.id}`)
+    await load()
+  })
 }
-async function removeHook(w) {
+function removeHook(w) {
   if (!confirm(`Remove the webhook “${w.name}”? It gets no more changes.`)) return
-  await api.del(`/api/health/webhooks/${w.id}`)
-  await load()
+  return attempt(async () => {
+    await api.del(`/api/health/webhooks/${w.id}`)
+    await load()
+  })
 }
 
 const SENT = { state_changed: 'state change', engine_down: 'checks stopped', engine_up: 'checks running again',
@@ -162,12 +171,9 @@ async function toggleSample(id) {
   }
 }
 
-async function copy(text = fresh.value.value) {
-  try {
-    await navigator.clipboard.writeText(text)
-    copied.value = true
-    setTimeout(() => (copied.value = false), 2500)
-  } catch {
+async function copy(text = fresh.value.value, key = 'fresh') {
+  const ok = await copyClip(text, key)
+  if (!ok) {
     message.value = { kind: 'error', text: 'Copying needs a secure context – select the text and copy it by hand.' }
   }
 }
@@ -194,7 +200,7 @@ onMounted(load)
           <div v-if="samples[e.id]" class="cmd-block sample">
             <div class="cmd-bar-top">
               <span>{{ samples[e.id].url ? `Live from ${samples[e.id].url}` : 'Example built from the current states' }}</span>
-              <button type="button" class="btn-sm" @click="copy(samples[e.id].text)"><Icon name="copy" :size="14" />Copy</button>
+              <button type="button" class="btn-sm" @click="copy(samples[e.id].text, e.id)"><Icon :name="copied === e.id ? 'check' : 'copy'" :size="14" />{{ copied === e.id ? 'Copied' : 'Copy' }}</button>
             </div>
             <pre class="cmd-text">{{ samples[e.id].text }}</pre>
           </div>
@@ -260,7 +266,7 @@ onMounted(load)
     <div v-if="fresh" class="cmd-block">
       <div class="cmd-bar-top">
         <span>{{ fresh.kind === 'token' ? 'Token' : 'Signing key' }} for {{ fresh.name }} · shown only now</span>
-        <button type="button" class="btn-sm" @click="copy()"><Icon :name="copied ? 'check' : 'copy'" :size="14" />{{ copied ? 'Copied' : 'Copy' }}</button>
+        <button type="button" class="btn-sm" @click="copy(fresh.value, 'fresh')"><Icon :name="copied === 'fresh' ? 'check' : 'copy'" :size="14" />{{ copied === 'fresh' ? 'Copied' : 'Copy' }}</button>
       </div>
       <pre class="cmd-text">{{ fresh.value }}</pre>
     </div>

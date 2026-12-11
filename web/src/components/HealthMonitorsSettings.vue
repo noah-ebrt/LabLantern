@@ -27,11 +27,17 @@ function saved() {
   emit('changed')
 }
 async function pause(m) {
-  await api.post(`/api/health/monitors/${m.id}/pause`, { paused: !m.paused })
-  emit('changed')
+  message.value = null
+  try {
+    await api.post(`/api/health/monitors/${m.id}/pause`, { paused: !m.paused })
+    emit('changed')
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 async function remove(m) {
   if (!confirm(`Stop monitoring ${m.name}? Its history is deleted too.`)) return
+  message.value = null
   try {
     await api.del(`/api/health/monitors/${m.id}`)
     emit('changed')
@@ -42,8 +48,13 @@ async function remove(m) {
 async function newBeat(m) {
   const c = m.checks.find((x) => x.kind === 'heartbeat')
   if (!confirm('Create a new heartbeat address? The old one stops working.')) return
-  const r = await api.post(`/api/health/checks/${c.id}/heartbeat-token`)
-  beat.value = `${window.location.origin}/api/health/beat/${r.token}`
+  message.value = null
+  try {
+    const r = await api.post(`/api/health/checks/${c.id}/heartbeat-token`)
+    beat.value = `${window.location.origin}/api/health/beat/${r.token}`
+  } catch (e) {
+    message.value = { kind: 'error', text: e.message }
+  }
 }
 const fritzStatus = computed(() => (props.options.fritz ? { tone: 'ok', text: 'Connected' } : { tone: 'neutral', text: 'Optional · not set up' }))
 </script>

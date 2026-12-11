@@ -4,6 +4,7 @@ import { api } from '../api.js'
 import { useLive } from '../live.js'
 import { CHECKS, POSTURE, RUN_TRIGGER, checkClass, fmtNum as fmt, hostState, hostVersion, label, runLabel } from '../labels.js'
 import { useScanTrigger } from '../runSteps.js'
+import { useClipboard } from '../composables/useClipboard.js'
 import { ago, fmtClock, fmtDateTime, fmtDay, fmtWeekdayTime } from '../time.js'
 import Icon from '../components/Icon.vue'
 import RunProgress from '../components/RunProgress.vue'
@@ -105,14 +106,8 @@ const updLink = computed(() => {
   return one ? { path: '/systeme', query: { open: String(hosts[0].id) } } : { path: '/systeme' }
 })
 const ewSystems = computed(() => [...new Set(ewHits.value.flatMap((w) => w.systems))])
-const copiedStep = ref(-1)
-async function copyStep(i, text) {
-  try {
-    await navigator.clipboard.writeText(text)
-    copiedStep.value = i
-    setTimeout(() => { if (copiedStep.value === i) copiedStep.value = -1 }, 1600)
-  } catch { /* ohne Clipboard-Rechte bleibt der Befehl markierbar */ }
-}
+const { copied: copiedStep, copy: copyClip } = useClipboard(1600)
+const copyStep = (i, text) => copyClip(text, i)
 
 // Detailansicht einer Matrixzeile: woher jede Bewertung kommt
 const detail = ref(null)
@@ -143,7 +138,7 @@ useLive(['systems', 'runs', 'findings', 'settings'], loadData, 1000)
 
   <p v-if="error" class="message error" role="alert">{{ error }}</p>
   <p v-if="triggerMessage" class="message success" role="status">{{ triggerMessage }}</p>
-  <RunProgress ref="progress" @done="loadData" />
+  <RunProgress ref="progress" :active-run="data?.active_run ?? null" managed @done="loadData" />
 
   <template v-if="data">
     <section v-if="data.reports_paused_until" class="notice" data-test="reports-paused">
@@ -204,7 +199,7 @@ useLive(['systems', 'runs', 'findings', 'settings'], loadData, 1000)
         </div>
         <div class="kpi-center">
           <span class="kpi-value">{{ fmt(data.findings[l.key]) }}</span>
-          <div class="host-c" aria-hidden="true">
+          <div class="mini" aria-hidden="true">
             <i v-for="(h, i) in series(l.key)" :key="i" :style="{ height: h + '%' }" :class="{ last: i === series(l.key).length - 1 }" />
           </div>
         </div>

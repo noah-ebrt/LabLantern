@@ -2,6 +2,7 @@
 // Ansicht „By host“: Zahlen je Host, dann die Funde eines Hosts gruppiert nach Maßnahme (Image, Kernel, Pakete …).
 // Die Filter der Fundliste gelten hier gleich (params kommt aus FindingsView).
 import { label, fmtNum as fmt } from '../labels.js'
+import { useClipboard } from '../composables/useClipboard.js'
 import { ref, watch } from 'vue'
 import { api } from '../api.js'
 import Icon from './Icon.vue'
@@ -14,7 +15,8 @@ const detail = ref(null)
 const loading = ref(false)
 const error = ref('')
 const openGroup = ref(null)
-const copied = ref(null)
+const { copied, copy: copyClip } = useClipboard(1600)
+let loadSeq = 0
 
 const STATES = {
   update: ['Update fixes these', 'ok'],
@@ -27,6 +29,7 @@ const STATES = {
 }
 
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
@@ -34,25 +37,23 @@ async function load() {
     q.delete('system_id')
     if (props.hostId) {
       q.set('system_id', props.hostId)
-      detail.value = await api.get(`/api/findings/groups?${q}`)
+      const res = await api.get(`/api/findings/groups?${q}`)
+      if (seq !== loadSeq) return
+      detail.value = res
     } else {
       detail.value = null
-      hosts.value = await api.get(`/api/findings/by-host?${q}`)
+      const res = await api.get(`/api/findings/by-host?${q}`)
+      if (seq !== loadSeq) return
+      hosts.value = res
     }
   } catch (e) {
-    error.value = e.message
+    if (seq === loadSeq) error.value = e.message
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
-async function copy(g) {
-  try {
-    await navigator.clipboard.writeText(g.command)
-    copied.value = g.key
-    setTimeout(() => { if (copied.value === g.key) copied.value = null }, 1600)
-  } catch { /* ohne Clipboard-Rechte bleibt der Befehl markierbar */ }
-}
+const copy = (g) => copyClip(g.command, g.key)
 
 watch(() => [props.params, props.hostId], () => { openGroup.value = null; load() }, { immediate: true, deep: true })
 defineExpose({ load })
@@ -172,5 +173,4 @@ defineExpose({ load })
 .group-foot { display: flex; gap: 0.25rem; margin-top: 0.5rem; flex-wrap: wrap; }
 .pkgs { margin-top: 0.5rem; }
 .pkgs .truncate { max-width: 40ch; }
-.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

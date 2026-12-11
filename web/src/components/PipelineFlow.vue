@@ -123,7 +123,6 @@ const run = computed(() => props.data.active_run)
 const step = computed(() => currentStep(run.value))   // collecting | database | canary | scan | saving | null
 const FLOW = { done: 'ok', active: 'active', pending: 'idle' }
 const last = computed(() => props.data.last_run)
-const nextRun = computed(() => (props.data.next_run ? fmtWeekdayTime(props.data.next_run) : null))
 const short = computed(() => props.data.short_run || null)
 // Nächster Lauf, ob täglich oder kurz: was zuerst kommt, steht über dem Zeitplan
 const nextAny = computed(() => {
@@ -204,7 +203,7 @@ const stages = computed(() => {
     ai: (() => {
       const e = ew.value
       const c = e?.counts || {}
-      const passed = e?.at ? ago(hoursSince(new Date(e.at * 1000).toISOString())) : null
+      const passed = e?.at ? ago(hoursSince(e.at)) : null
       return {
         id: 'ai', kind: 'info', icon: 'sparkles', title: 'AI early warning', col: 3,
         note: passed ? `last pass ${passed}` : 'not run yet',
@@ -411,7 +410,7 @@ const failing = computed(() => props.data.coverage.flatMap((s) => Object.entries
         silently dropped. Affected entries become findings (high when exploited, otherwise info); the AI can never
         remove or downgrade a finding.</p>
       <dl>
-        <dt>Last pass</dt><dd>{{ ew?.at ? fmtDateTime(new Date(ew.at * 1000).toISOString()) : 'never' }}</dd>
+        <dt>Last pass</dt><dd>{{ ew?.at ? fmtDateTime(ew.at) : 'never' }}</dd>
         <dt>Last 30 days</dt><dd>{{ ew?.counts?.betroffen || 0 }} affected · {{ ew?.counts?.unklar || 0 }} to review · {{ ew?.counts?.nicht_betroffen || 0 }} not affected</dd>
         <dt>AI provider</dt><dd>{{ aiLine }}</dd>
         <dt>Feeds</dt><dd>{{ ew?.feed_errors ? `${ew.feed_errors} could not be read` : 'all readable' }}</dd>

@@ -16,6 +16,7 @@ from .models import ScanJob, put_setting, setting
 from .scanrun import (
     IMAGE_ID, JobStateError, WorkerResultIn, claim_job, fail_job, image_sbom_path, process_scan_result, sbom_path,
 )
+from .util import extract_bearer
 
 WORKER_SEEN_KEY = "worker.last_seen"
 
@@ -54,8 +55,8 @@ class ProgressIn(BaseModel):
 
 def build_worker_router(ctx: Context) -> APIRouter:
     def require_worker(authorization: str | None = Header(None)):
-        sent = (authorization or "").removeprefix("Bearer ").strip()
-        if not ctx.worker_token or not hmac.compare_digest(sent.encode(), ctx.worker_token.encode()):
+        sent = extract_bearer(authorization)
+        if not ctx.worker_token or not sent or not hmac.compare_digest(sent.encode(), ctx.worker_token.encode()):
             raise HTTPException(401, "Invalid worker token")
 
     router = APIRouter(prefix="/worker", dependencies=[Depends(require_worker)])
@@ -93,7 +94,7 @@ def build_worker_router(ctx: Context) -> APIRouter:
         if not listed or not IMAGE_ID.match(image_id):
             raise HTTPException(404, "no SBOM for this image in this job")
         path = image_sbom_path(ctx, system_id, image_id)
-        if not listed or not IMAGE_ID.match(image_id) or not path.is_file():
+        if not path.is_file():
             raise HTTPException(404, "no SBOM for this image in this job")
         return FileResponse(path, media_type="application/json")
 

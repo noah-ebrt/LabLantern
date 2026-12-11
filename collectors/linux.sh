@@ -15,7 +15,9 @@ D=${LL_DIR:-/etc/lablantern-collector}
 . "${LL_OS_RELEASE:-/etc/os-release}"
 os_id=$(printf %s "${ID:-}" | tr -cd 'a-z0-9._-')
 
-esc() { sed 's/\\/\\\\/g; s/"/\\"/g'; }
+TAB=$(printf '\t')
+CR=$(printf '\r')
+esc() { sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/${TAB}/\\\\t/g; s/${CR}//g"; }
 
 # Eingabe: Name, Version, Architektur, Quellpaket[, Quellversion, Status], durch Tab getrennt. Die purl hat dieselbe
 # Form wie die des Agenten (server/app/sbom.py, purl_for): Ohne Quellpaket fände der Abgleich z. B. libssl3 nicht
@@ -65,13 +67,20 @@ packages() {   # dieselbe Reihenfolge wie der Agent: dpkg vor rpm
 containers() {   # höchstens 50, wie die API erlaubt
 	command -v docker >/dev/null 2>&1 || return 0
 	n=0
-	for id in $(docker ps -q | head -n 50); do
-		# shellcheck disable=SC2046 # Name, Image und ID trennen
-		set -- $(docker inspect -f '{{.Name}} {{.Config.Image}} {{.Image}}' "$id")
-		digests=$(docker image inspect -f '{{range .RepoDigests}}"{{.}}",{{end}}' "$3" | sed 's/,$//')
+	for id in $(docker ps -q 2>/dev/null | head -n 50); do
+		info=$(docker inspect -f '{{.Name}} {{.Config.Image}} {{.Image}}' "$id" 2>/dev/null) || continue
+		# shellcheck disable=SC2086 # Name, Image und ID trennen
+		set -- $info
+		[ $# -ge 3 ] || continue
+		digests=$(docker image inspect -f '{{range .RepoDigests}}{{.}}
+{{end}}' "$3" 2>/dev/null | esc | awk 'NF {printf "%s\"%s\"", (i++ ? "," : ""), $0}')
 		[ "$n" -gt 0 ] && printf ','
-		printf '{"name":"%s","image":"%s","image_id":"%s","repo_digests":[%s]' "${1#/}" "$(printf %s "$2" | esc)" "$3" "$digests"
-		command -v syft >/dev/null 2>&1 && printf ',"sbom":%s' "$(syft -q "docker:$3" -o cyclonedx-json)"
+		printf '{"name":"%s","image":"%s","image_id":"%s","repo_digests":[%s]' \
+			"$(printf %s "${1#/}" | esc)" "$(printf %s "$2" | esc)" "$(printf %s "$3" | esc)" "$digests"
+		if command -v syft >/dev/null 2>&1; then
+			sbom=$(syft -q "docker:$3" -o cyclonedx-json 2>/dev/null || true)
+			[ -n "$sbom" ] && printf ',"sbom":%s' "$sbom"
+		fi
 		printf '}'
 		n=$((n + 1))
 	done

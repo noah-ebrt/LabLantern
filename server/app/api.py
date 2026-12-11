@@ -1,3 +1,5 @@
+import threading
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -47,6 +49,7 @@ def set_session_cookie(ctx: Context, response: Response, raw: str) -> None:
 
 def build_router(ctx: Context, guards: Guards) -> APIRouter:
     router = APIRouter()
+    setup_lock = threading.Lock()
     current_session = guards.current_session
     require_csrf = guards.require_csrf
 
@@ -88,31 +91,33 @@ def build_router(ctx: Context, guards: Guards) -> APIRouter:
 
     @router.post("/setup/complete")
     def setup_complete_route(body: SetupCompleteIn, request: Request):
-        check_setup_token(request, body.setup_token)
-        key = f"setup:{client_ip(request)}"
-        secret = ctx.secrets.get(SETUP_TOTP_SECRET)
-        step = auth.match_totp_step(secret, body.totp_code, ctx.clock()) if secret else None
-        if step is None:
-            ctx.setup_limiter.fail(key)
-            raise HTTPException(400, "Invalid TOTP code or second factor not set up")
-        with ctx.session_factory() as s:
-            user = AdminUser(
-                username=body.username,
-                password_hash=auth.hash_password(body.password),
-                role="admin",
-                totp_last_step=step,
-            )
-            s.add(user)
-            s.flush()
-            token_row = s.get(Setting, "setup.token_hash")
-            if token_row is not None:
-                s.delete(token_row)
-            ctx.audit(s, body.username, "setup.completed")
-            s.commit()
-            user_id = user.id
-        ctx.secrets.set(f"totp.{user_id}", secret)
-        ctx.secrets.delete(SETUP_TOTP_SECRET)
-        ctx.setup_limiter.reset(key)
+        with setup_lock:
+            check_setup_token(request, body.setup_token)
+            key = f"setup:{client_ip(request)}"
+            secret = ctx.secrets.get(SETUP_TOTP_SECRET)
+            step = auth.match_totp_step(secret, body.totp_code, ctx.clock()) if secret else None
+            if step is None:
+                ctx.setup_limiter.fail(key)
+                raise HTTPException(400, "Invalid TOTP code or second factor not set up")
+            with ctx.session_factory() as s:
+                if s.scalar(select(AdminUser.id).limit(1)) is not None:
+                    raise HTTPException(409, "Setup is already complete")
+                user = AdminUser(
+                    username=body.username,
+                    password_hash=auth.hash_password(body.password),
+                    role="admin",
+                    totp_last_step=step,
+                )
+                s.add(user)
+                s.flush()
+                token_row = s.get(Setting, "setup.token_hash")
+                if token_row is not None:
+                    s.delete(token_row)
+                ctx.secrets.set(f"totp.{user.id}", secret, session=s)
+                ctx.secrets.delete(SETUP_TOTP_SECRET, session=s)
+                ctx.audit(s, body.username, "setup.completed")
+                s.commit()
+            ctx.setup_limiter.reset(key)
         return {"ok": True}
 
     @router.post("/login")

@@ -13,6 +13,7 @@ import urllib.request
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from .connectors import PortIndex, _note
 from .containers import containers_of
@@ -144,7 +145,7 @@ def refresh_cftunnel(ctx: Context) -> dict:
             else:
                 rules += [{**r, "tunnel": t.get("name", "")} for r in ingress]
         with ctx.session_factory() as s:
-            systems = list(s.query(System).filter(System.status == "active"))
+            systems = list(s.scalars(select(System).where(System.status == "active")))
             exposed, via, unmatched = map_ingress(rules, systems)
         state.update(ok=True, error="", checked_at=state["at"], tunnels=len(tunnels),
                      exposed={str(k): v for k, v in exposed.items()}, via={str(k): v for k, v in via.items()},
@@ -182,11 +183,11 @@ def build_cftunnel_router(ctx: Context, guards: Guards) -> APIRouter:
         account = body.account_id.strip().lower()
         if not _ACCOUNT.match(account):
             raise HTTPException(422, "Account ID is the 32-character hex ID from the Cloudflare dashboard")
-        if body.token is None and not ctx.secrets.get(CF_SECRET):
+        if body.token is None and not ctx.secrets.meta(CF_SECRET)["set"]:
             raise HTTPException(422, "API token required")
-        if body.token is not None:
-            ctx.secrets.set(CF_SECRET, body.token.strip())
         with ctx.session_factory() as s:
+            if body.token is not None:
+                ctx.secrets.set(CF_SECRET, body.token.strip(), session=s)
             put_setting(s, CF_CONFIG, {"account_id": account})
             ctx.audit(s, found[0].username, "connector.cftunnel.saved", account)
             s.commit()
@@ -194,8 +195,8 @@ def build_cftunnel_router(ctx: Context, guards: Guards) -> APIRouter:
 
     @router.delete("/cftunnel")
     def remove(found=Depends(guards.require_admin)):
-        ctx.secrets.delete(CF_SECRET)
         with ctx.session_factory() as s:
+            ctx.secrets.delete(CF_SECRET, session=s)
             for key in (CF_CONFIG, CF_STATE):
                 put_setting(s, key, None)
             ctx.audit(s, found[0].username, "connector.cftunnel.removed", "")

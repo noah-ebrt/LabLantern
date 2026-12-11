@@ -18,7 +18,7 @@ import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from . import auth
 from .context import Context
@@ -53,21 +53,22 @@ def pairing_code(ca_fp: str, secret: str, nonce: str) -> str:
 
 
 def expire_pairings(ctx: Context, s) -> None:
-    """Abgelaufene Anfragen schließen und ihre Tokens löschen (committet selbst; der Geheimnisspeicher
-    schreibt über eine eigene Verbindung)."""
+    """Abgelaufene Anfragen schließen und ihre Tokens atomar löschen (committet nur bei Änderungen)."""
     gone = []
     for p in s.scalars(select(Pairing).where(Pairing.status.in_(("committed", "pending", "approved")),
                                              Pairing.created_at < ctx.clock() - PAIRING_TTL)):
         p.status = "expired"
         gone.append(p.id)
-    s.commit()
+    if not gone:
+        return
     for pid in gone:
-        ctx.secrets.delete(f"pairing.{pid}")
+        ctx.secrets.delete(f"pairing.{pid}", session=s)
+    s.commit()
 
 
 def approve_pairing(ctx: Context, s, pairing: Pairing, actor: str) -> System:
     """Legt das System an oder hängt das Pairing an ein bestehendes gleichen Namens (Funde bleiben erhalten).
-    Committet selbst, weil das Token danach im Geheimnisspeicher landet."""
+    Schreibt System, Token-Geheimnis, Status und Audit in einer atomaren Transaktion."""
     token = auth.new_token(32)
     system = s.scalar(select(System).where(System.name == pairing.hostname))
     if system is None:
@@ -77,8 +78,8 @@ def approve_pairing(ctx: Context, s, pairing: Pairing, actor: str) -> System:
     system.status, system.ip = "active", pairing.ip
     system.awaiting_report_since = ctx.clock()          # bis zum ersten Report: „Initialisierung“
     system.agent_token_hash = auth.sha256_hex(token)   # ein altes Token gilt ab jetzt nicht mehr
-    s.commit()
-    ctx.secrets.set(f"pairing.{pairing.id}", token)   # vor der Freigabe, damit der Status nie ohne Token "approved" ist
+    s.flush()
+    ctx.secrets.set(f"pairing.{pairing.id}", token, session=s)
     pairing.status, pairing.system_id = "approved", system.id
     ctx.audit(s, actor, "agent.paired", f"{pairing.hostname} ({pairing.ip}), code {pairing.code}")
     s.commit()
@@ -88,6 +89,7 @@ def approve_pairing(ctx: Context, s, pairing: Pairing, actor: str) -> System:
 def build_pairing_router(ctx: Context, guards: Guards) -> APIRouter:
     router = APIRouter()
     limiter = auth.RateLimiter(ctx.clock, max_failures=10, window=600)
+    poll_limiter = auth.RateLimiter(ctx.clock, max_failures=60, window=60)
 
     @router.post("/agent/pair")
     def request_pairing(body: PairIn, request: Request):
@@ -115,8 +117,12 @@ def build_pairing_router(ctx: Context, guards: Guards) -> APIRouter:
             return {"pairing_id": p.id, "nonce": p.nonce, "expires_in": PAIRING_TTL}
 
     @router.post("/agent/pair/{pairing_id}/reveal")
-    def reveal(pairing_id: int, body: StatusIn):
+    def reveal(pairing_id: int, body: StatusIn, request: Request):
         """Zweiter Schritt: Das Geheimnis muss zum Commitment passen; erst dann entsteht der Code für den Admin."""
+        rkey = f"reveal:{client_ip(request)}"
+        if poll_limiter.blocked(rkey):
+            raise HTTPException(429, "Too many requests", headers={"Retry-After": str(poll_limiter.retry_after(rkey))})
+        poll_limiter.fail(rkey)
         fp = ca_fingerprint(ctx.settings)
         if fp is None:
             raise HTTPException(503, "Root certificate unreadable")
@@ -132,7 +138,11 @@ def build_pairing_router(ctx: Context, guards: Guards) -> APIRouter:
         return {"status": "pending"}
 
     @router.post("/agent/pair/{pairing_id}/status")
-    def pairing_status(pairing_id: int, body: StatusIn):
+    def pairing_status(pairing_id: int, body: StatusIn, request: Request):
+        skey = f"status:{client_ip(request)}"
+        if poll_limiter.blocked(skey):
+            raise HTTPException(429, "Too many requests", headers={"Retry-After": str(poll_limiter.retry_after(skey))})
+        poll_limiter.fail(skey)
         with ctx.session_factory() as s:
             expire_pairings(ctx, s)
             p = s.get(Pairing, pairing_id)
@@ -140,11 +150,17 @@ def build_pairing_router(ctx: Context, guards: Guards) -> APIRouter:
                 raise HTTPException(404, "Unknown pairing")
             if p.status != "approved":
                 return {"status": p.status}
-            p.status = "collected"   # Token nur einmal
+            # Atomarer Übergang approved -> collected, damit parallele Polls das Token nie doppelt oder leer lesen
+            claimed = s.execute(
+                update(Pairing).where(Pairing.id == pairing_id, Pairing.status == "approved").values(status="collected")
+            )
+            if claimed.rowcount != 1:
+                s.rollback()
+                return {"status": "collected"}
             system_id = p.system_id
+            token = ctx.secrets.get(f"pairing.{pairing_id}", session=s)
+            ctx.secrets.delete(f"pairing.{pairing_id}", session=s)
             s.commit()
-        token = ctx.secrets.get(f"pairing.{pairing_id}")
-        ctx.secrets.delete(f"pairing.{pairing_id}")
         return {"status": "approved", "agent_token": token, "system_id": system_id}
 
     @router.get("/pairings")

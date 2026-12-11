@@ -1,12 +1,13 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api.js'
 import Icon from '../components/Icon.vue'
 import { useLive } from '../live.js'
 import { usePasskey } from '../webauthn.js'
 import { signedCommand } from '../commands.js'
 import { timeAgo } from '../time.js'
-import { APPLIANCE_KINDS, hostVersion } from '../labels.js'
+import { ACTION_LABELS, APPLIANCE_KINDS, hostVersion } from '../labels.js'
+import { useClipboard } from '../composables/useClipboard.js'
 import ApplianceGuide from '../components/ApplianceGuide.vue'
 import ConnectorDetailModal from '../components/ConnectorDetailModal.vue'
 import HostDetailModal from '../components/HostDetailModal.vue'
@@ -21,7 +22,9 @@ const loading = ref(false)
 const showAddModal = ref(false)
 const enrollData = ref(null)
 const enrollLoading = ref(false)
-const copied = ref(false)
+const { copied: clipKey, copy: copyClip } = useClipboard(2500)
+const copied = computed(() => clipKey.value === 'cmd')
+const copiedUpdate = computed(() => clipKey.value === 'update')
 
 // Host-Popup (Inventar und Befehle)
 const openId = ref(null)
@@ -41,7 +44,6 @@ async function sendSigned(type, sys) {
 
 // Laufende gefährliche Aktionen meldet der Server je System (pending_action). Die Knöpfe bleiben gesperrt,
 // bis der Agent fertig ist, scheitert oder nicht antwortet – auch nach Neuladen und in anderen Tabs.
-const ACTION_LABELS = { update_agent: 'Updating…', reboot: 'Rebooting…', uninstall: 'Removing…' }
 const busy = (s) => !!s?.pending_action
 const busyLabel = (s) => ACTION_LABELS[s?.pending_action] || ''
 
@@ -81,13 +83,9 @@ async function updateAll() {
   }
 }
 
-const copiedUpdate = ref(false)
 async function copyUpdate() {
-  try {
-    await navigator.clipboard.writeText(update.value.update_cmd)
-    copiedUpdate.value = true
-    setTimeout(() => (copiedUpdate.value = false), 2500)
-  } catch {
+  const ok = await copyClip(update.value.update_cmd, 'update')
+  if (!ok) {
     error.value = 'Copying needs a secure context (https) – select the command and copy it by hand.'
   }
 }
@@ -134,8 +132,13 @@ async function approvePairing(p) {
 
 async function rejectPairing(p) {
   if (!confirm(`Reject the pairing request from ${p.hostname} (${p.ip})?`)) return
-  await api.post(`/api/pairings/${p.id}/reject`)
-  await loadPairings()
+  error.value = ''
+  try {
+    await api.post(`/api/pairings/${p.id}/reject`)
+    await loadPairings()
+  } catch (e) {
+    error.value = e.message
+  }
 }
 
 // silent: Live-Aktualisierung ohne „Loading…“-Flackern und ohne eine Fehlermeldung zu löschen
@@ -146,9 +149,13 @@ async function loadSystems(silent = false) {
   }
   try {
     const before = systems.value
-    systems.value = await api.get('/api/systems')
+    const [sysList, upd] = await Promise.all([
+      api.get('/api/systems'),
+      api.get('/api/systems/agent-update').catch(() => null),
+    ])
+    systems.value = sysList
+    if (upd) update.value = upd
     await loadAppliances()
-    update.value = await api.get('/api/systems/agent-update')
     reportFinished(before)
   } catch (e) {
     if (!silent) error.value = e.message
@@ -158,9 +165,8 @@ async function loadSystems(silent = false) {
 }
 
 // Live-Updates vom Server
-useLive(['systems'], () => loadSystems(true))
+useLive(['systems', 'commands'], () => loadSystems(true))
 useLive(['pairings'], loadPairings)
-useLive(['commands'], () => loadSystems(true))
 
 // Hinzufügen: erst die Art des Hosts, dann deren Anleitung. Geräte ohne Agent laufen über ihre API (Connector).
 const HOST_KINDS = [
@@ -265,7 +271,7 @@ function trustCertificate(s) {
 async function startLinux() {
   enrollLoading.value = true
   enrollData.value = null
-  copied.value = false
+  clipKey.value = null
   try {
     enrollData.value = await api.post('/api/systems/enrollment-token', {})
   } catch (e) {
@@ -275,11 +281,9 @@ async function startLinux() {
   }
 }
 
-function copyCommand(text) {
+async function copyCommand(text) {
   if (!text) return
-  navigator.clipboard.writeText(text)
-  copied.value = true
-  setTimeout(() => (copied.value = false), 2500)
+  await copyClip(text, 'cmd')
 }
 
 async function approveSystem(id) {
@@ -316,8 +320,12 @@ async function deleteSystem(id) {
   }
   if (sys?.status === 'connector') {
     if (!confirm(`Remove the connection to ${sys.name} and delete its findings?`)) return
-    await api.del(`/api/settings/appliances/${id}`)
-    await loadSystems()
+    try {
+      await api.del(`/api/settings/appliances/${id}`)
+      await loadSystems()
+    } catch (e) {
+      error.value = e.message
+    }
     return
   }
   const manual = windows
@@ -494,7 +502,7 @@ onMounted(() => {
   </div>
 
   <!-- Add System Modal -->
-  <Modal v-if="showAddModal" class="setup-modal" size="lg" @close="showAddModal = false">
+  <Modal v-if="showAddModal" label="Add a host" class="setup-modal" size="lg" @close="showAddModal = false">
     <template v-if="!addKind">
       <h2>Add a host</h2>
       <p class="subtitle">Choose what kind of host it is. Each kind has its own guide.</p>

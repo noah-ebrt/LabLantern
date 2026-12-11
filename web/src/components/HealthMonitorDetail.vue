@@ -13,13 +13,17 @@ const RANGES = [['24h', '24 h'], ['7d', '7 days'], ['30d', '30 days'], ['90d', '
 const range = ref('24h')
 const hist = ref(null)
 const error = ref('')
+let loadSeq = 0
 
 async function load() {
+  const seq = ++loadSeq
   try {
-    hist.value = await api.get(`/api/health/monitors/${props.monitor.id}/history?range=${range.value}`)
+    const res = await api.get(`/api/health/monitors/${props.monitor.id}/history?range=${range.value}`)
+    if (seq !== loadSeq) return
+    hist.value = res
     error.value = ''
   } catch (e) {
-    error.value = e.message
+    if (seq === loadSeq) error.value = e.message
   }
 }
 watch([range, () => props.refresh], load, { immediate: true })

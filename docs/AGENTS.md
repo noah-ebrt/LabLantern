@@ -26,7 +26,7 @@ approve the host in the list.
 ## What an agent reports
 
 - OS name and version, kernel, architecture
-- installed packages (dpkg, rpm, apk) as an SBOM, pending security updates, reboot required
+- installed packages (dpkg, rpm) as an SBOM, pending security updates, reboot required
 - Docker and Podman containers (also stopped ones) with runtime, image, image ID, registry digests, published ports
   and a safe subset of labels (`com.docker.compose.*`, `org.opencontainers.*`, `traefik.enable` and Traefik router
   labels). **Never** environment variables, Traefik middlewares or services, or other labels.

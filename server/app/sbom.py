@@ -60,7 +60,7 @@ SCANNABLE_PURL_TYPES = ("deb", "rpm", "apk", "npm", "pypi", "golang", "cargo", "
 _LANGUAGE = ("npm", "pypi", "golang", "cargo", "gem", "nuget", "composer")
 # Distro-Pakete nur für Distributionen mit Advisories in Grypes Datenbank; sonst hieße es "0 Funde" statt n/a
 _DISTROS = {
-    "deb": ("debian", "ubuntu"),
+    "deb": ("debian", "ubuntu", "raspbian", "kali", "linuxmint", "pop", "devuan"),
     "rpm": ("rhel", "centos", "rocky", "almalinux", "ol", "amzn", "sles", "opensuse-leap", "fedora", "photon",
             "mariner", "azurelinux"),
     "apk": ("alpine", "wolfi", "chainguard"),

@@ -10,7 +10,7 @@ export const session = reactive({
   role: '',
 })
 
-export function applyState(s) {
+function applyState(s) {
   session.setup_complete = s.setup_complete
   session.authenticated = !!s.authenticated
   session.username = s.username || ''
@@ -18,6 +18,13 @@ export function applyState(s) {
   setCsrf(s.csrf_token || null)
   if (session.authenticated) loadTimeZone()
   session.loaded = true
+}
+
+export function clearSession() {
+  session.authenticated = false
+  session.username = ''
+  session.role = ''
+  setCsrf(null)
 }
 
 export async function refreshSession() {

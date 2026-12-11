@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 // Linienverlauf (SVG) für die Verlaufsseite.
 // points: [{ label, title, extra }] je x-Wert; series: [{ key, label, color, values: [Zahl|null] }]
@@ -15,6 +15,9 @@ const props = defineProps({
 const W = 1000
 const H = 300
 const hover = ref(null)
+watch(() => props.points.length, (n) => {
+  if (hover.value != null && hover.value >= n) hover.value = null
+})
 
 const top = computed(() => {
   if (props.max) return props.max

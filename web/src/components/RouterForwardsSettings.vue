@@ -30,7 +30,7 @@ const summary = (st) => `${st.forwards} port forwards, ${Object.values(st.expose
 const badge = (cfg, st) => (!cfg ? { tone: 'neutral', text: 'Not connected' } : !st?.configured ? { tone: 'neutral', text: 'Not read yet' }
   : st.ok ? { tone: 'ok', text: 'Connected' } : { tone: 'danger', text: 'Failing' })
 const stateLine = (st) => !st?.configured ? 'Not read yet'
-  : st.ok ? `Last read ${timeAgo(new Date(st.at * 1000).toISOString())}: ${summary(st)}` : `Last read failed: ${st.error}`
+  : st.ok ? `Last read ${timeAgo(st.at)}: ${summary(st)}` : `Last read failed: ${st.error}`
 
 async function load(kind) {
   const r = await api.get(`/api/settings/router/${kind}`)
@@ -76,6 +76,7 @@ const remove = (kind) => {
 }
 
 onMounted(() => Promise.all(Object.keys(ROUTERS).map((k) => load(k).catch(() => {}))))
+defineExpose({ data })
 </script>
 
 <template>
@@ -113,8 +114,6 @@ onMounted(() => Promise.all(Object.keys(ROUTERS).map((k) => load(k).catch(() => 
 </template>
 
 <style scoped>
-.more summary { cursor: pointer; font-size: 0.8125rem; color: var(--text-2); width: fit-content; }
-.more[open] summary { margin-bottom: 0.5rem; }
 .more-line { display: block; font-size: 0.75rem; color: var(--muted); padding: 0.125rem 0; overflow-wrap: anywhere; }
 .more-line .mono { color: var(--text-2); }
 </style>

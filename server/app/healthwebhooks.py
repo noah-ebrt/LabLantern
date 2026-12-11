@@ -5,6 +5,7 @@ Format von /api/health/states plus "event" und "changes". Signiert mit HMAC-SHA2
 (X-Lablantern-Timestamp, X-Lablantern-Signature: sha256=<hex>), so dass ein Empfänger alte Aufrufe verwerfen kann;
 X-Lablantern-Delivery bleibt bei Wiederholungen gleich. Der Schlüssel wird beim Anlegen einmal angezeigt.
 Keine Weiterleitungen: ein Ziel, das umleitet, gilt als Fehler. Fehlschläge werden nach BACKOFF wiederholt."""
+import functools
 import hashlib
 import hmac
 import logging
@@ -42,7 +43,8 @@ def check_url(url: str) -> str:
     if parts.username or parts.password:
         raise ValueError("Put credentials in the path or query, not before the host")
     port = f":{parts.port}" if parts.port else ""
-    return f"{parts.scheme}://{parts.hostname}{port}"
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"{parts.scheme}://{host}{port}"
 
 
 def split_list(value: str) -> list[str]:
@@ -103,6 +105,13 @@ def later(delay: float, fn, *args) -> None:
     t.start()
 
 
+def _safe_submit(submit, *args) -> None:
+    try:
+        submit(*args)
+    except RuntimeError:
+        pass  # Executor already shut down
+
+
 def deliver(ctx: Context, webhook_id: int, event: str, body: bytes, delivery: str = "", attempt: int = 0,
             submit=None) -> str:
     """Ein Versuch. Schlägt er fehl und ist `submit` (Executor.submit) gegeben, folgt der nächste nach BACKOFF."""
@@ -120,7 +129,8 @@ def deliver(ctx: Context, webhook_id: int, event: str, body: bytes, delivery: st
         row.last_error = f"{error} · retry {attempt + 1} of {len(BACKOFF)} follows" if again else error
         s.commit()
     if again:
-        later(BACKOFF[attempt], submit, deliver, ctx, webhook_id, event, body, delivery, attempt + 1, submit)
+        later(BACKOFF[attempt], functools.partial(_safe_submit, submit),
+              deliver, ctx, webhook_id, event, body, delivery, attempt + 1, submit)
     elif error:
         log.warning("Health webhook %s not delivered (%s): %s", webhook_id, event, error)
     return error

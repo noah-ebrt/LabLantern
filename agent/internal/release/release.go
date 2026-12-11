@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -39,12 +40,16 @@ func PublicKey() ed25519.PublicKey {
 }
 
 func fileSHA(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // BuildManifest erfasst alle lablantern-agent-* Dateien eines Build-Verzeichnisses.
@@ -99,16 +104,29 @@ func (m *Manifest) CheckFile(name, path string) error {
 	return nil
 }
 
+func parseVersionSegment(s string) int {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0
+	}
+	n, _ := strconv.Atoi(s[:i])
+	return n
+}
+
 // Newer meldet, ob Version a echt neuer ist als b (keine Downgrades).
 func Newer(a, b string) bool {
-	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
-	for i := 0; i < 3; i++ {
+	pa, pb := strings.Split(strings.TrimPrefix(a, "v"), "."), strings.Split(strings.TrimPrefix(b, "v"), ".")
+	n := max(len(pa), len(pb), 3)
+	for i := 0; i < n; i++ {
 		var x, y int
 		if i < len(pa) {
-			x, _ = strconv.Atoi(pa[i])
+			x = parseVersionSegment(pa[i])
 		}
 		if i < len(pb) {
-			y, _ = strconv.Atoi(pb[i])
+			y = parseVersionSegment(pb[i])
 		}
 		if x != y {
 			return x > y

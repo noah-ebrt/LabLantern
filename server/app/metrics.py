@@ -4,7 +4,6 @@ keine Fund-Details: nur Zählungen und Zustände je System und Prüfung."""
 import hmac
 import json
 import secrets
-import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
@@ -13,7 +12,8 @@ from sqlalchemy import func, select
 from .auth import sha256_hex
 from .context import Context
 from .guards import Guards
-from .models import EarlyWarning, Finding, ScanRun, System, put_setting, setting
+from .models import EarlyWarning, Finding, HealthMonitor, ScanRun, System, put_setting, setting
+from .util import extract_bearer, version_tuple
 
 TOKEN_KEY = "metrics.token"   # {"hash": SHA-256, "created_at": ISO}
 CHECK_VALUE = {"ok": 0, "fund": 1, "offen": 2, "fehler": 3}
@@ -42,13 +42,14 @@ class Exposition:
 
 
 def render(ctx: Context) -> str:
-    from .agent_api import is_connected, _version
+    from .agent_api import has_agent, is_connected
     from .coverage import calculate_coverage_matrix
     from .scanrun import image_sbom_path, sbom_path
     from .worker_api import worker_last_seen
 
     m = Exposition()
     now = datetime.now(timezone.utc)
+    newest = ctx.settings_agent_version()
     m.add("lablantern_up", "1 while the LabLantern master answers.", 1)
     with ctx.session_factory() as s:
         for sev, n in s.execute(select(Finding.severity, func.count(Finding.id)).where(Finding.status == "open")
@@ -66,15 +67,15 @@ def render(ctx: Context) -> str:
             for check, c in row["checks"].items():
                 m.add("lablantern_check_status", "Per system and check: 0 ok, 1 finding, 2 queued, 3 error.",
                       CHECK_VALUE.get(c["status"], 3), system=row["system_name"], check=check)
-        newest = ctx.settings_agent_version()
         for sys in s.scalars(select(System).where(System.status == "active")):
             if sys.last_seen:
                 m.add("lablantern_agent_report_age_seconds", "Seconds since the agent's last report.",
                       round((now - sys.last_seen).total_seconds()), system=sys.name)
-            m.add("lablantern_agent_connected", "1 while the agent holds its command connection.",
-                  int(is_connected(ctx, sys)), system=sys.name)
-            m.add("lablantern_agent_outdated", "1 if a newer agent release is available.",
-                  int(_version(sys.agent_version) < _version(newest)), system=sys.name)
+            if has_agent(sys):
+                m.add("lablantern_agent_connected", "1 while the agent holds its command connection.",
+                      int(is_connected(ctx, sys)), system=sys.name)
+                m.add("lablantern_agent_outdated", "1 if a newer agent release is available.",
+                      int(version_tuple(sys.agent_version) < version_tuple(newest)), system=sys.name)
         run = s.scalar(select(ScanRun).where(ScanRun.finished_at.is_not(None))
                        .order_by(ScanRun.finished_at.desc()).limit(1))
         if run:
@@ -96,15 +97,12 @@ def render(ctx: Context) -> str:
         for kind, last in (setting(s, "watchdog.last") or {}).items():
             m.add("lablantern_watchdog_ping_ok", "1 if the last ping to the offsite watchdog was delivered.",
                   int(bool(last.get("ok"))), check=kind)
-    age = worker_last_seen(ctx)["age_seconds"]
-    m.add("lablantern_worker_last_seen_age_seconds", "Seconds since the scan worker last asked for a job.", age)
-    from .models import HealthMonitor
-
-    with ctx.session_factory() as s:
         for mon in s.scalars(select(HealthMonitor).order_by(HealthMonitor.slug)):
             value = -1 if mon.paused else {"up": 1, "degraded": 0.5, "down": 0}.get(mon.state, -1)
             m.add("lablantern_health_state", "Health monitor: 1 up, 0.5 degraded, 0 down, -1 unknown or paused.", value,
                   monitor=mon.slug, name=mon.name)
+    age = worker_last_seen(ctx)["age_seconds"]
+    m.add("lablantern_worker_last_seen_age_seconds", "Seconds since the scan worker last asked for a job.", age)
     return m.text()
 
 
@@ -117,7 +115,7 @@ def build_metrics_router(ctx: Context, guards: Guards) -> APIRouter:
             cfg = setting(s, TOKEN_KEY)
         if not cfg:
             raise HTTPException(404, "Metrics are disabled (enable them under Settings)")
-        given = (authorization or "").removeprefix("Bearer ").strip()
+        given = extract_bearer(authorization)
         if not given or not hmac.compare_digest(sha256_hex(given), cfg["hash"]):
             raise HTTPException(401, "Bearer token required", headers={"WWW-Authenticate": "Bearer"})
         return Response(render(ctx), media_type="text/plain; version=0.0.4; charset=utf-8")

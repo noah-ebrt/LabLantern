@@ -34,6 +34,16 @@ if [ "$stamp" = "$(cat .worker-deployed 2>/dev/null)" ] && [ -n "$(docker compos
     exit $agent_failed
 fi
 
+# Wait briefly for the newly recreated server container to become exec-ready before querying SQLite.
+i=0
+while [ $i -lt 15 ]; do
+    if docker compose exec -T server true >/dev/null 2>&1; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+
 active=$(docker compose exec -T server python -c "
 import sqlite3
 c = sqlite3.connect('file:/data/lablantern.db?mode=ro', uri=True)

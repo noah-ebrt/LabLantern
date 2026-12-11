@@ -18,12 +18,12 @@ from datetime import datetime
 from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.orm import aliased
 
-from .earlywarning import PACKAGE_MANAGERS, UPGRADE, purge_kernels
+from .coverage import SCANNER_SOURCES as SCANNERS
+from .osinfo import PACKAGE_MANAGERS, UPGRADE, purge_kernels
 from .models import Finding, ScanRun, System
 from .recommend import APPLIANCE_TEXT, KERNEL, _inventory, image_action
+from .util import compare_version_key
 
-SCANNERS = ("grype", "osv", "both")
-APPLIANCES = ("truenas", "homeassistant", "proxmox", "synology", "opnsense")
 DESKTOP = re.compile(r"webkit|javascriptcore|mozjs|gnome|gtk|evolution|yelp")
 RANK = {"kritisch": 0, "hoch": 1, "mittel": 2, "info": 3}
 MAX_PACKAGES = 60
@@ -70,7 +70,7 @@ def _add(g: dict, row) -> None:
                                        "fixed_version": "", "count": 0, "severity": "info", "kev": 0})
     p["count"] += row.n
     p["kev"] += row.kev
-    if row.fixed_version > p["fixed_version"]:
+    if row.fixed_version and compare_version_key(row.fixed_version) > compare_version_key(p["fixed_version"]):
         p["fixed_version"] = row.fixed_version
     worst = min((s for s in ("kritisch", "hoch", "mittel", "info") if getattr(row, s)), key=RANK.get, default="info")
     if RANK[worst] < RANK[p["severity"]]:

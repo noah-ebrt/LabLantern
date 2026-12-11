@@ -93,7 +93,7 @@ class SecretStore:
         self._sf = session_factory
         self._master = master_key
 
-    def set(self, name: str, value: str) -> None:
+    def set(self, name: str, value: str, session: Session | None = None) -> None:
         aad = name.encode()
         dek = os.urandom(32)
         row_values = dict(
@@ -101,33 +101,47 @@ class SecretStore:
             ciphertext=_seal(dek, value.encode(), aad),
             updated_at=utcnow(),
         )
-        with self._sf() as s:
-            row = s.get(Secret, name)
+        if session is not None:
+            row = session.get(Secret, name)
             if row is None:
-                s.add(Secret(name=name, **row_values))
+                session.add(Secret(name=name, **row_values))
             else:
                 for k, v in row_values.items():
                     setattr(row, k, v)
+            return
+        with self._sf() as s:
+            self.set(name, value, session=s)
             s.commit()
 
-    def get(self, name: str) -> str | None:
-        """Nur für interne Nutzung (z. B. SMTP-Versand). Nie über die API ausgeben."""
-        with self._sf() as s:
-            row = s.get(Secret, name)
+    def get(self, name: str, session: Session | None = None) -> str | None:
+        """Nur für interne Nutzung. Nie über die API ausgeben."""
+        if session is not None:
+            row = session.get(Secret, name)
+        else:
+            with self._sf() as s:
+                row = s.get(Secret, name)
         if row is None:
             return None
         aad = name.encode()
         dek = _open(self._master, row.wrapped_dek, aad)
         return _open(dek, row.ciphertext, aad).decode()
 
-    def meta(self, name: str) -> dict:
-        with self._sf() as s:
-            row = s.get(Secret, name)
+    def meta(self, name: str, session: Session | None = None) -> dict:
+        if session is not None:
+            row = session.get(Secret, name)
+        else:
+            with self._sf() as s:
+                row = s.get(Secret, name)
         if row is None:
             return {"set": False, "updated_at": None}
         return {"set": True, "updated_at": row.updated_at.isoformat()}
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str, session: Session | None = None) -> None:
+        if session is not None:
+            row = session.get(Secret, name)
+            if row is not None:
+                session.delete(row)
+            return
         with self._sf() as s:
             row = s.get(Secret, name)
             if row is not None:

@@ -125,10 +125,10 @@ def build_integrations_router(ctx: Context, guards: Guards) -> APIRouter:
             if body.password is not None:
                 changed.append("password changed")
             put_setting(s, SMTP_CONFIG_KEY, new.__dict__)
+            if body.password is not None:
+                ctx.secrets.set(SMTP_PASSWORD_SECRET, body.password, session=s)
             ctx.audit(s, user.username, "integration.smtp.saved", ", ".join(changed) or "no change")
             s.commit()
-        if body.password is not None:
-            ctx.secrets.set(SMTP_PASSWORD_SECRET, body.password)
         return {"ok": True}
 
     @router.post("/smtp/test")

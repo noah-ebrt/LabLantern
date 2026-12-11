@@ -103,7 +103,10 @@ class HealthFeed:
                 self.snap = snap
                 waiters, self._waiters = self._waiters, set()
             for loop, event in waiters:
-                loop.call_soon_threadsafe(event.set)
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    pass
             if prev is not None:
                 self._announce(prev, snap)
             return snap

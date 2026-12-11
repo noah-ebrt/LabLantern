@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import { api } from '../api.js'
+import { isoDay } from '../time.js'
 
 // Proxmox-Gäste in der Abdeckung (PLAN-extensions D1): ohne Agent eine Lücke; gestoppte oder bewusste Ausnahmen
 // mit Grund und Datum ausnehmen, wie bei Hosts (höchstens 180 Tage)
@@ -8,7 +9,6 @@ const props = defineProps({ guests: { type: Array, required: true } })
 const emit = defineEmits(['changed'])
 
 const STATUS = { ok: ['OK', 'badge ok'], fehler: ['GAP', 'badge danger'], excluded: ['EXCLUDED', 'badge neutral'] }
-const isoDay = (days) => new Date(Date.now() + days * 86400000).toISOString().slice(0, 10)
 const open = ref(null)   // subject des Gasts, dessen Formular offen ist
 const form = ref({ until: '', reason: '' })
 const busy = ref(false)

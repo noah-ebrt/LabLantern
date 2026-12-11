@@ -73,20 +73,17 @@ def _image_id(c: CollectorContainerIn) -> str:
     return c.image_id or "sha256:" + hashlib.sha256(c.image.encode()).hexdigest()
 
 
-def _write(path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+from .util import atomic_write_text as _write, extract_bearer
 
 
 def build_collector_router(ctx: Context, guards: Guards) -> APIRouter:
     router = APIRouter()
 
     def authorize(authorization: str | None) -> int:
-        if not authorization or not authorization.startswith("Bearer "):
+        raw = extract_bearer(authorization)
+        if not raw:
             raise HTTPException(401, "Authorization header with bearer token required")
-        token_hash = auth.sha256_hex(authorization.removeprefix("Bearer ").strip())
+        token_hash = auth.sha256_hex(raw)
         with ctx.session_factory() as s:
             system = s.scalar(select(System).where(System.agent_token_hash == token_hash,
                                                    System.host_type == HOST_TYPE))
@@ -126,14 +123,17 @@ def build_collector_router(ctx: Context, guards: Guards) -> APIRouter:
             system.ip = ip
             system.container_count = len(containers)
             system.collection_errors = "{}"
+            os_name = report.os.name if (report.os.version and report.os.version in report.os.name) else f"{report.os.name} {report.os.version}".strip()
             system.inventory_json = json.dumps({
-                "os_name": f"{report.os.name} {report.os.version}", "os_id": report.os.id,
+                "os_name": os_name, "os_id": report.os.id,
                 "os_version_id": report.os.version, "containers": containers,
                 "packages_count": len(report.packages), "has_sbom": True,
                 "collector": {"schema": "v1", "ecosystems": ecosystems},
             })
             if containers:
                 learn_baseline(system)
+            from .agent_api import resolve_removed_packages
+            resolve_removed_packages(s, system.id, sbom, now)
             s.commit()
             recheck_after_report(ctx, s)
         advance_collecting_runs(ctx)

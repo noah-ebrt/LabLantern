@@ -124,6 +124,9 @@ class Registry:
         return ''
 
     def _open(self, method, url, registry, repo, accept=None):
+        from .util import validate_outbound_url
+        if validate_outbound_url(url, allow_http=False, allow_private=False):
+            raise urllib.error.URLError("disallowed registry URL")
         headers = {'Accept': accept} if accept else {}
         token = self.tokens.get((registry, repo))
         if token:
@@ -138,10 +141,10 @@ class Registry:
             query = {k: v for k, v in params.items() if k in ('service', 'scope')}
             query.setdefault('scope', f'repository:{repo}:pull')
             realm = params['realm'] + '?' + urllib.parse.urlencode(query)
-            if not realm.startswith('https://'):
+            if not realm.startswith('https://') or validate_outbound_url(realm, allow_http=False, allow_private=False):
                 raise
             with self.opener(urllib.request.Request(realm), timeout=TIMEOUT) as r:
-                body = json.load(r)
+                body = json.loads(r.read(4_000_000))
             self.tokens[(registry, repo)] = body.get('token') or body.get('access_token')
             return self._open(method, url, registry, repo, accept)
 
@@ -152,7 +155,7 @@ class Registry:
         if digest:
             return digest
         with self._get(url, registry, repo) as r:
-            return 'sha256:' + hashlib.sha256(r.read()).hexdigest()
+            return 'sha256:' + hashlib.sha256(r.read(4_000_000)).hexdigest()
 
     def _get(self, url, registry, repo):
         if registry in self.budget:
@@ -187,7 +190,7 @@ class Registry:
         tags = []
         for _ in range(MAX_TAG_PAGES):
             with self._open('GET', url, registry, repo) as r:
-                tags += json.load(r).get('tags') or []
+                tags += json.loads(r.read(4_000_000)).get('tags') or []
                 link = r.headers.get('Link', '')
             m = re.search(r'<([^>]+)>;\s*rel="next"', link)
             if not m:
