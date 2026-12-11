@@ -162,6 +162,39 @@ def request_scan_run(ctx: Context, trigger: str) -> ScanRun:
     return enqueue_scan_run(ctx, trigger)
 
 
+def request_host_scan(ctx: Context, system_id: int, fresh: bool = True) -> ScanRun:
+    """Einzelnen Host neu scannen (nach einem Patch zum schnellen Verifizieren)."""
+    with _scan_lock:
+        with ctx.session_factory() as s:
+            if s.scalar(select(ScanRun.id).where(ScanRun.status.in_(ACTIVE)).limit(1)):
+                raise ScanAlreadyActive("A scan is already running")
+            sys = s.get(System, system_id)
+            if sys is None:
+                raise LookupError("System not found")
+            if sys.status != "active":
+                raise ValueError("System is not active")
+            if sys.host_type == "windows" and not sbom_path(ctx, sys.id).is_file():
+                raise ValueError("This system has no scannable package SBOM")
+            wait_agent = fresh and sys.host_type != "collector"
+            if wait_agent:
+                run = ScanRun(status="collecting", trigger="host", canary_status="offen")
+                s.add(run)
+                s.flush()
+                put_setting(s, REFRESH_KEY, {
+                    "run_id": run.id, "at": datetime.now(timezone.utc).isoformat(),
+                    "clock": ctx.clock(), "system_ids": [sys.id],
+                })
+                s.commit()
+            else:
+                run = ScanRun(status="queued", trigger="host", canary_status="offen")
+                s.add(run)
+                s.flush()
+                _create_job(ctx, s, run, system_ids=[sys.id])
+                s.commit()
+    watchdog.run_started(ctx, run.id, "host")
+    return run
+
+
 def refresh_request(s) -> dict | None:
     data = setting(s, REFRESH_KEY)
     if data is None:
@@ -194,11 +227,16 @@ def collection_progress(ctx: Context, s) -> dict | None:
     req = refresh_request(s)
     if req is None:
         return None
-    systems = s.scalars(select(System).where(System.status == "active")).all()
+    q = select(System).where(System.status == "active")
+    only = req.get("system_ids")
+    if only:
+        q = q.where(System.id.in_(only))
+    systems = s.scalars(q).all()
     ready_ids = [x.id for x in systems if _system_ready(ctx, s, x, req["at"])]
     # ready_ids: welche Hosts schon bereit sind (frischer Report samt Image-SBOMs), für die Pipeline-Anzeige
     return {"run_id": req["run_id"], "systems_total": len(systems), "systems_reported": len(ready_ids),
-            "ready_ids": ready_ids, "timeout_in": max(0, int(req["clock"] + COLLECT_TIMEOUT - ctx.clock()))}
+            "ready_ids": ready_ids, "timeout_in": max(0, int(req["clock"] + COLLECT_TIMEOUT - ctx.clock())),
+            "system_ids": only}
 
 
 def advance_collecting_runs(ctx: Context) -> None:
@@ -216,7 +254,7 @@ def advance_collecting_runs(ctx: Context) -> None:
         if moved.rowcount != 1:
             s.rollback()
             return
-        _create_job(ctx, s, s.get(ScanRun, prog["run_id"]))
+        _create_job(ctx, s, s.get(ScanRun, prog["run_id"]), system_ids=prog.get("system_ids"))
         s.commit()
 
 
@@ -229,19 +267,31 @@ def agent_should_report(ctx: Context, system: System, s=None) -> bool:
     else:
         with ctx.session_factory() as sess:
             req = refresh_request(sess)
-    return req is not None and seen < req["at"]
+    if req is None:
+        return False
+    only = req.get("system_ids")
+    if only and system.id not in only:
+        return False
+    return seen < req["at"]
 
 
-def _create_job(ctx: Context, s, run: ScanRun) -> None:
-    # ohne Windows-Agenten: Sie melden keine Pakete, es gibt nichts zu scannen (Abdeckung: Paket-CVEs n/a)
-    systems = s.scalars(select(System).where(System.status == "active", System.host_type != "windows")
-                        .order_by(System.name)).all()
+def _create_job(ctx: Context, s, run: ScanRun, system_ids: list[int] | None = None) -> None:
+    q = select(System).where(System.status == "active").order_by(System.name)
+    if system_ids:
+        q = q.where(System.id.in_(system_ids))
+    else:
+        # Windows-Agenten nur aufnehmen, wenn eine Software-SBOM vorliegt
+        pass
+    all_systems = s.scalars(q).all()
+    systems = [x for x in all_systems if x.host_type != "windows" or sbom_path(ctx, x.id).is_file()]
     payload = {"systems": [
         {"id": x.id, "name": x.name, "sbom": sbom_path(ctx, x.id).is_file(),
          "images": [{**img, "sbom": image_sbom_path(ctx, x.id, img["id"]).is_file()} for img in system_images(x)]}
         for x in systems
     ]}
-    s.add(ScanJob(target_type="full_scan", run_id=run.id, status="pending",
+    target_type = "host_scan" if system_ids and len(system_ids) == 1 else "full_scan"
+    target_id = system_ids[0] if target_type == "host_scan" else None
+    s.add(ScanJob(target_type=target_type, target_id=target_id, run_id=run.id, status="pending",
                   queued_at=ctx.clock(), payload=json.dumps(payload)))
 
 
@@ -296,26 +346,58 @@ def _send(ctx: Context, run_id: int, info: dict) -> None:
             run_row.coverage_percent = info["coverage"].get("coverage_percent")
             s.commit()
     notifier = ctx.notifier
-    if info.get("trigger") == "short" and not short_run_notable(info):
-        # Kurzlauf: nur melden, wenn er etwas Neues findet; sonst kämen vier gleiche Berichte am Tag
-        _set_notify_status(ctx, run_id, "skipped: short run, nothing new")
+    from .briefing import get_notify_policy, queue_for_briefing, record_event, scan_run_is_urgent
+    from .reportpolicy import is_changed
+
+    npol = get_notify_policy(ctx)
+    if info.get("trigger") in ("short", "host") and not short_run_notable(info, threshold=npol["short_run_threshold"]):
+        # Kurzlauf / Einzelhost-Scan: nicht dringend genug für sofortige Unterbrechung; Änderungen fürs Briefing merken
+        if npol["digest_enabled"] and is_changed(info):
+            new_n = len(info.get("new_findings") or [])
+            res_n = int(info.get("resolved_count") or 0)
+            queue_for_briefing(
+                ctx, "scan_delta",
+                f"Run #{run_id} ({info.get('trigger')})",
+                f"{new_n} new, {res_n} resolved",
+                {k: info.get(k) for k in ("run_id", "trigger", "new_findings", "resolved_count",
+                                          "reopened_count", "changed_count", "system_errors", "snooze_ended")},
+                reason=f"queued for briefing ({npol['digest_time']})",
+            )
+            _set_notify_status(ctx, run_id, f"queued for briefing ({npol['digest_time']})")
+            return
+        _set_notify_status(ctx, run_id, f"skipped: {info.get('trigger')} run, nothing new")
         return
-    # Ein Kurzlauf meldet nur Auffälliges, das ist ein Alarm; sonst entscheidet die Stufe
-    kind = "alert" if info.get("trigger") == "short" or run_level(info) in ALERT_LEVELS else "report"
+    # Dringende Läufe (Fehler, roter Canary, neue kritische Funde, auffälliger Kurzlauf) unterbrechen sofort
+    urgent = (info.get("trigger") in ("short", "host")
+              or scan_run_is_urgent(info, alert_on_known_critical=npol["alert_on_known_critical"]))
+    kind = "alert" if urgent else "report"
     policy = get_report_policy(ctx)
     regular = info.get("trigger") == "scheduled" and kind == "report"
     if regular:
         # Häufigkeit und Pause gelten nur für den Bericht des geplanten Laufs; Handläufe meldet LabLantern immer
         from .schedule import get_timezone
         now_local = datetime.fromtimestamp(ctx.clock(), ZoneInfo(get_timezone(ctx)))
-        decision = report_decision(policy, info, now_local)
+        decision = report_decision(policy, info, now_local, alert_on_known_critical=npol["alert_on_known_critical"])
         if decision != "send":
             _set_notify_status(ctx, run_id, decision)
+            record_event(ctx, "report", "suppressed", f"Run #{run_id} report skipped", reason=decision)
             return
     if info.get("trigger") == "scheduled" and policy["frequency"] == "weekly":
         info["period"] = "weekly"
+    if regular and npol["digest_enabled"]:
+        payload = {k: info.get(k) for k in ("run_id", "trigger", "period", "summary", "new_findings",
+                                            "resolved_count", "reopened_count", "changed_count", "system_errors",
+                                            "snoozed", "snooze_ended", "early_warnings", "coverage",
+                                            "canary_ok", "db_ok", "osv_ok", "osv_disabled")}
+        queue_for_briefing(
+            ctx, "report", f"Daily scan #{run_id}",
+            f"{len(info.get('new_findings') or [])} new, {info.get('resolved_count', 0)} resolved",
+            payload, reason=f"queued for briefing ({npol['digest_time']})",
+        )
+        _set_notify_status(ctx, run_id, f"queued for briefing ({npol['digest_time']})")
+        return
     subject, body = format_run_report(info)
-    html = run_report_html(subject, info, MAX_LISTED_FINDINGS)
+    html = run_report_html(subject, info, MAX_LISTED_FINDINGS, base_url=npol["base_url"])
     try:
         ok, err = notifier(subject, body, html, kind=kind) if notifier else (False, "no notification channel")
     except Exception as e:  # ein kaputter Kanal darf die Auswertung nie kippen
@@ -334,10 +416,9 @@ def _set_notify_status(ctx: Context, run_id: int, status: str) -> None:
             s.commit()
 
 
-def short_run_notable(info: dict) -> bool:
-    return (info["status"] != "success" or not info["canary_ok"] or not info.get("db_ok", True)
-            or bool(info.get("system_errors")) or bool(info.get("repeat_no_data")) or bool(info.get("sharp_drops"))
-            or any(f["severity"] in ("kritisch", "hoch") for f in info.get("new_findings") or []))
+def short_run_notable(info: dict, threshold: str = "high") -> bool:
+    from .briefing import short_run_is_notable
+    return short_run_is_notable(info, threshold=threshold)
 
 
 def process_scan_result(ctx: Context, job_id: int, result: WorkerResultIn) -> ScanRun:
@@ -349,6 +430,7 @@ def process_scan_result(ctx: Context, job_id: int, result: WorkerResultIn) -> Sc
         log.exception("Traefik labels could not be evaluated")
     new_findings: list[dict] = []
     new_objs: list[Finding] = []
+    resolved_findings: list[dict] = []
     resolved = reopened = changed = osv_closed = 0
     system_errors: list[tuple[str, str]] = []
     repeat_no_data: list[str] = []
@@ -413,6 +495,9 @@ def process_scan_result(ctx: Context, job_id: int, result: WorkerResultIn) -> Sc
                     continue  # bestehende Funde bleiben unverändert, nichts wird still „behoben“
 
                 exposed = exposed_targets(system, set(auto.get(sid, {}))) if system else set()
+                if system is not None:
+                    from .posture import sync_posture_findings
+                    sync_posture_findings(s, system, now, auto_map=auto)
                 existing = {(f.target, f.cve_id, f.component, f.installed_version): f for f in s.scalars(
                     select(Finding).where(Finding.system_id == sid, Finding.status.in_(["open", "accepted"]),
                                           Finding.source.in_(SCANNER_SOURCES)))}
@@ -423,7 +508,7 @@ def process_scan_result(ctx: Context, job_id: int, result: WorkerResultIn) -> Sc
                         continue
                     seen.add(key)
                     internet = fi.target in exposed
-                    sev = classify_severity(fi.cvss_score, fi.kev, fi.has_fix, internet, fi.severity_label)
+                    sev = classify_severity(fi.cvss_score, fi.kev, fi.has_fix, internet, fi.severity_label, fi.epss_score)
                     f = existing.get(key)
                     fields = dict(title=fi.title[:500], severity=sev, fixed_version=fi.fixed_version,
                                   cvss_score=fi.cvss_score, epss_score=fi.epss_score, kev=fi.kev,
@@ -462,6 +547,10 @@ def process_scan_result(ctx: Context, job_id: int, result: WorkerResultIn) -> Sc
                         kept += 1
                         continue
                     resolved += 1
+                    resolved_findings.append({"cve_id": f.cve_id, "component": f.component,
+                                              "installed_version": f.installed_version,
+                                              "fixed_version": f.fixed_version, "severity": f.severity,
+                                              "kev": f.kev, "system_name": meta["name"], "target": f.target})
                 if is_sharp_drop(drop_cfg, len(existing), len(seen) + kept):
                     sharp_drops.append((meta["name"], len(existing), len(seen)))
             run.status = "partial" if system_errors else "success"
@@ -472,6 +561,18 @@ def process_scan_result(ctx: Context, job_id: int, result: WorkerResultIn) -> Sc
         new_findings = [d for d, nf in zip(new_findings, new_objs) if nf.status == "open"]
         snooze_ended = ended_since(s, previous_finished, now)
         reopened = len(snooze_ended)
+        sev_rank = {"kritisch": 0, "hoch": 1, "mittel": 2, "info": 3}
+        new_sorted = sorted(new_findings, key=lambda d: (sev_rank.get(d["severity"], 3), not d.get("kev"), d["cve_id"]))
+        res_sorted = sorted(resolved_findings, key=lambda d: (sev_rank.get(d["severity"], 3), not d.get("kev"), d["cve_id"]))
+        run.diff_json = json.dumps({
+            "new_count": len(new_findings),
+            "resolved_count": resolved,
+            "reopened_count": reopened,
+            "changed_count": changed,
+            "new": new_sorted[:100],
+            "resolved": res_sorted[:100],
+            "reopened": snooze_ended[:100],
+        })
         s.flush()
         run.summary_counts = json.dumps(_counts(s))
         run.config_version = config_version(s)

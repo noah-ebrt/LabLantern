@@ -135,6 +135,8 @@ def test_config_version_changes_with_exposure(ctx):
 
 
 def test_short_run_reports_only_news(ctx):
+    from app.briefing import set_notify_policy
+    set_notify_policy(ctx, {"digest_enabled": False, "short_run_threshold": "high"})
     sid = make_system(ctx)
     enqueue_scan_run(ctx, "short")
     job = claim_job(ctx)

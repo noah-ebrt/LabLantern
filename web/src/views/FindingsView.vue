@@ -2,7 +2,7 @@
 import { label, fmtNum as fmt, nvdUrl } from '../labels.js'
 import { isoDay } from '../time.js'
 import { useClipboard } from '../composables/useClipboard.js'
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { useLive } from '../live.js'
@@ -30,6 +30,11 @@ const onlyExposed = ref(route.query.exposed === 'true')
 const onlyFix = ref(route.query.has_fix === 'true')
 // Fix jetzt einspielbar: Host-Paketupdate oder neueres Image (Übersicht „Fixable now“)
 const onlyFixable = ref(route.query.fixable === 'true')
+// EPSS threshold & sort
+const minEpss = ref(route.query.min_epss || '')
+const sortBy = ref(route.query.sort || 'severity')
+const EPSS_OPTIONS = [['', 'Any EPSS'], ['0.1', 'EPSS ≥ 10%'], ['0.5', 'EPSS ≥ 50%'], ['0.7', 'EPSS ≥ 70%']]
+const SORT_OPTIONS = [['severity', 'Sort: Most urgent'], ['epss', 'Sort: Highest EPSS'], ['cvss', 'Sort: Highest CVSS'], ['newest', 'Sort: Newest']]
 // Aus „What to do“ auf der Übersicht: Funde eines Hosts (ohne eigenes Auswahlfeld, bleibt bis zum nächsten Filter)
 const systemId = ref(route.query.system_id || '')
 const filterTarget = ref(route.query.target || '')
@@ -47,11 +52,12 @@ function currentParams() {
   if (onlyExposed.value) p.exposed = 'true'
   if (onlyFix.value) p.has_fix = 'true'
   if (onlyFixable.value) p.fixable = 'true'
+  if (minEpss.value) p.min_epss = minEpss.value
   return p
 }
 const SOURCES = [['', 'All sources'], ['scanner', 'Scanners (Grype/OSV)'], ['osv', 'OSV only'], ['both', 'Both scanners'],
-  ['products', 'Versions & EOL'], ['appliances', 'Devices via API'], ['npm', 'TLS certificates'], ['ai', 'AI early warning']]
-const SOURCE_LABELS = { grype: 'Grype', osv: 'OSV only', both: 'Grype + OSV', registry: 'Registry', eol: 'endoflife.date', npm: 'NPM certificate', ai: 'AI', truenas: 'TrueNAS', homeassistant: 'Home Assistant', proxmox: 'Proxmox VE', synology: 'Synology DSM', opnsense: 'OPNsense' }
+  ['products', 'Versions & EOL'], ['posture', 'Security posture'], ['appliances', 'Devices via API'], ['npm', 'TLS certificates'], ['ai', 'AI early warning']]
+const SOURCE_LABELS = { grype: 'Grype', osv: 'OSV only', both: 'Grype + OSV', registry: 'Registry', eol: 'endoflife.date', npm: 'NPM certificate', posture: 'Posture', ai: 'AI', truenas: 'TrueNAS', homeassistant: 'Home Assistant', proxmox: 'Proxmox VE', synology: 'Synology DSM', opnsense: 'OPNsense', pihole: 'Pi-hole', adguard: 'AdGuard Home' }
 // Eigene Funde haben keine NVD-Seite: Registry/EOL/Frühwarnung verlinken nicht auf NVD
 const nvdLink = (f) => (f.cve_id.startsWith('CVE-') ? nvdUrl(f.cve_id) : null)
 const query = ref(route.query.q || '')
@@ -65,12 +71,32 @@ const copyCommand = (f) => copyClip(f.action.command, f.id)
 // Snooze: zurückstellen bis zu einem Datum (max. 180 Tage), mit Grund; endet von selbst bei KEV, höherer Einstufung, Fix
 const showSnoozeModal = ref(false)
 const selectedFinding = ref(null)
+const snoozeGroupTarget = ref(null)   // { systemId, systemName, target, title, count, kind } oder null
+const snoozeBulkIds = ref([])         // ausgewählte Finding-IDs aus der Liste
+const selectedIds = ref([])
 const snoozeReason = ref('')
 const snoozeScope = ref('occurrence')
 const snoozeUntil = ref('')
 const snoozeError = ref('')
 const snoozeSaving = ref(false)
 let loadSeq = 0
+
+const openOnPage = computed(() => findings.value.filter((f) => f.status === 'open'))
+const allSelected = computed(() => openOnPage.value.length > 0 && openOnPage.value.every((f) => selectedIds.value.includes(f.id)))
+function toggleSelectAll() {
+  selectedIds.value = allSelected.value ? [] : openOnPage.value.map((f) => f.id)
+}
+function toggleSelect(id) {
+  selectedIds.value = selectedIds.value.includes(id)
+    ? selectedIds.value.filter((x) => x !== id)
+    : [...selectedIds.value, id]
+}
+function exportUrl(format) {
+  const params = new URLSearchParams({ ...currentParams(), format })
+  if (systemId.value) params.set('system_id', systemId.value)
+  if (filterTarget.value) params.set('target', filterTarget.value)
+  return `/api/findings/export?${params}`
+}
 
 async function loadCounts() {
   try { counts.value = (await api.get('/api/overview')).findings } catch { /* Zähler sind optional */ }
@@ -82,12 +108,14 @@ async function loadFindings() {
   error.value = ''
   try {
     const params = new URLSearchParams({ ...currentParams(), limit: PAGE, offset: offset.value })
+    if (sortBy.value && sortBy.value !== 'severity') params.set('sort', sortBy.value)
     if (systemId.value) params.set('system_id', systemId.value)
     if (filterTarget.value) params.set('target', filterTarget.value)
     const res = await api.page(`/api/findings?${params}`)
     if (seq !== loadSeq) return
     findings.value = res.items
     total.value = res.total
+    selectedIds.value = []
   } catch (e) {
     if (seq === loadSeq) error.value = e.message
   } finally {
@@ -97,6 +125,31 @@ async function loadFindings() {
 
 function openSnooze(finding) {
   selectedFinding.value = finding
+  snoozeGroupTarget.value = null
+  snoozeBulkIds.value = []
+  snoozeReason.value = ''
+  snoozeScope.value = 'occurrence'
+  snoozeUntil.value = isoDay(30)
+  snoozeError.value = ''
+  showSnoozeModal.value = true
+}
+
+function openBulkSnooze() {
+  if (!selectedIds.value.length) return
+  selectedFinding.value = null
+  snoozeGroupTarget.value = null
+  snoozeBulkIds.value = [...selectedIds.value]
+  snoozeReason.value = ''
+  snoozeScope.value = 'occurrence'
+  snoozeUntil.value = isoDay(30)
+  snoozeError.value = ''
+  showSnoozeModal.value = true
+}
+
+function openGroupSnooze(group) {
+  selectedFinding.value = null
+  snoozeGroupTarget.value = group
+  snoozeBulkIds.value = []
   snoozeReason.value = ''
   snoozeScope.value = 'occurrence'
   snoozeUntil.value = isoDay(30)
@@ -112,13 +165,39 @@ async function submitSnooze() {
   snoozeSaving.value = true
   snoozeError.value = ''
   try {
-    await api.post(`/api/findings/${selectedFinding.value.id}/snooze`, {
-      scope: snoozeScope.value,
-      until: snoozeUntil.value,
-      reason: snoozeReason.value,
-    })
+    if (selectedFinding.value) {
+      await api.post(`/api/findings/${selectedFinding.value.id}/snooze`, {
+        scope: snoozeScope.value,
+        until: snoozeUntil.value,
+        reason: snoozeReason.value,
+      })
+    } else if (snoozeBulkIds.value.length) {
+      await api.post('/api/findings/snooze-bulk', {
+        finding_ids: snoozeBulkIds.value,
+        scope: snoozeScope.value,
+        until: snoozeUntil.value,
+        reason: snoozeReason.value,
+      })
+      selectedIds.value = []
+    } else if (snoozeGroupTarget.value) {
+      const payload = {
+        system_id: snoozeGroupTarget.value.systemId,
+        target: snoozeGroupTarget.value.target,
+        scope: snoozeScope.value,
+        until: snoozeUntil.value,
+        reason: snoozeReason.value,
+      }
+      if (filterSeverity.value) payload.severity = filterSeverity.value
+      if (onlyFix.value) payload.has_fix = true
+      await api.post('/api/findings/snooze-bulk', payload)
+    }
     showSnoozeModal.value = false
-    await Promise.all([loadFindings(), loadCounts()])
+    if (mode.value === 'hosts') {
+      byHost.value?.load()
+      await loadCounts()
+    } else {
+      await Promise.all([loadFindings(), loadCounts()])
+    }
   } catch (e) {
     snoozeError.value = e.message
   } finally {
@@ -140,6 +219,8 @@ function syncRoute() {
     ...(onlyExposed.value && { exposed: 'true' }),
     ...(onlyFix.value && { has_fix: 'true' }),
     ...(onlyFixable.value && { fixable: 'true' }),
+    ...(minEpss.value && { min_epss: minEpss.value }),
+    ...(sortBy.value && sortBy.value !== 'severity' && { sort: sortBy.value }),
     ...(mode.value === 'list' && { view: 'list' }),
     ...(mode.value === 'hosts' && hostId.value && { host: hostId.value }),
     ...(mode.value === 'list' && systemId.value && { system_id: systemId.value }),
@@ -223,9 +304,16 @@ onMounted(() => {
       <h1>Findings</h1>
       <p class="subtitle">Vulnerabilities in host packages and container images, most urgent first</p>
     </div>
-    <div class="seg" role="tablist" aria-label="View">
-      <button role="tab" :aria-selected="mode === 'hosts'" :class="['seg-btn', { active: mode === 'hosts' }]" data-test="view-hosts" @click="setMode('hosts')">By host</button>
-      <button role="tab" :aria-selected="mode === 'list'" :class="['seg-btn', { active: mode === 'list' }]" data-test="view-list" @click="setMode('list')">List</button>
+    <div class="header-actions">
+      <div class="export-bar" aria-label="Export findings">
+        <a :href="exportUrl('csv')" class="btn-sm" data-test="export-csv" download>CSV</a>
+        <a :href="exportUrl('json')" class="btn-sm" data-test="export-json" download>JSON</a>
+        <a :href="exportUrl('sarif')" class="btn-sm" data-test="export-sarif" download>SARIF</a>
+      </div>
+      <div class="seg" role="tablist" aria-label="View">
+        <button role="tab" :aria-selected="mode === 'hosts'" :class="['seg-btn', { active: mode === 'hosts' }]" data-test="view-hosts" @click="setMode('hosts')">By host</button>
+        <button role="tab" :aria-selected="mode === 'list'" :class="['seg-btn', { active: mode === 'list' }]" data-test="view-list" @click="setMode('list')">List</button>
+      </div>
     </div>
   </div>
 
@@ -251,6 +339,12 @@ onMounted(() => {
       <select v-model="filterSource" aria-label="Source" @change="applyFilters">
         <option v-for="[v, l] in SOURCES" :key="v" :value="v">{{ l }}</option>
       </select>
+      <select v-model="minEpss" aria-label="Minimum EPSS" data-test="filter-epss" @change="applyFilters">
+        <option v-for="[v, l] in EPSS_OPTIONS" :key="v" :value="v">{{ l }}</option>
+      </select>
+      <select v-if="mode === 'list'" v-model="sortBy" aria-label="Sort findings" data-test="sort-findings" @change="applyFilters">
+        <option v-for="[v, l] in SORT_OPTIONS" :key="v" :value="v">{{ l }}</option>
+      </select>
       <label class="chk"><input v-model="onlyKev" type="checkbox" @change="applyFilters" />KEV</label>
       <label class="chk"><input v-model="onlyExposed" type="checkbox" @change="applyFilters" />Internet-exposed</label>
       <label class="chk"><input v-model="onlyFix" type="checkbox" @change="applyFilters" />Fix available</label>
@@ -259,15 +353,23 @@ onMounted(() => {
 
     <template v-if="mode === 'hosts'">
       <button v-if="hostId" class="btn-sm back" @click="openHost('')">← All hosts</button>
-      <FindingsByHost ref="byHost" :params="hostParams" :host-id="hostId" @open-host="openHost" @show-findings="showFindings" />
+      <FindingsByHost ref="byHost" :params="hostParams" :host-id="hostId" @open-host="openHost" @show-findings="showFindings" @snooze-group="openGroupSnooze" />
     </template>
     <template v-else>
     <p v-if="filterTarget" class="subtext scope">Only {{ targetLabel(filterTarget) }} on this host. <button class="btn-sm" @click="applyFilters">Show all</button></p>
+    <div v-if="selectedIds.length" class="bulk-bar" data-test="bulk-bar">
+      <span>{{ selectedIds.length }} selected</span>
+      <button class="btn-sm primary" data-test="bulk-snooze" @click="openBulkSnooze">Snooze selected</button>
+      <button class="btn-sm" @click="selectedIds = []">Clear</button>
+    </div>
     <div v-if="loading && !findings.length" class="empty">Loading findings…</div>
     <div v-else-if="findings.length" class="table-wrap" :class="{ stale: loading }">
       <table class="data-table">
         <thead>
           <tr>
+            <th class="sel-col">
+              <input v-if="openOnPage.length" type="checkbox" :checked="allSelected" aria-label="Select all open findings on page" @change="toggleSelectAll" />
+            </th>
             <th>Severity</th>
             <th>CVE</th>
             <th>Component</th>
@@ -281,6 +383,10 @@ onMounted(() => {
         <tbody>
           <template v-for="f in findings" :key="f.id">
           <tr :class="{ expanded: openAction === f.id }">
+            <td class="sel-col">
+              <input v-if="f.status === 'open'" type="checkbox" :checked="selectedIds.includes(f.id)"
+                     :aria-label="`Select ${f.cve_id}`" @change="toggleSelect(f.id)" />
+            </td>
             <td>
               <span :class="sevBadge(f.severity)">{{ label(f.severity) }}</span>
               <span v-if="f.kev" class="badge-kev" title="Known exploited (CISA KEV)">KEV</span>
@@ -303,7 +409,7 @@ onMounted(() => {
             </td>
             <td class="num">
               {{ f.cvss_score > 0 ? f.cvss_score.toFixed(1) : '–' }}
-              <span class="subtext">{{ (f.epss_score * 100).toFixed(1) }}%</span>
+              <span :class="['subtext', { 'epss-high': f.epss_score >= 0.5 }]">{{ (f.epss_score * 100).toFixed(1) }}%</span>
             </td>
             <td>
               <span v-if="f.fixed_version" class="mono text-success truncate fix" :title="f.fixed_version">{{ f.fixed_version }}</span>
@@ -320,7 +426,7 @@ onMounted(() => {
             </td>
           </tr>
           <tr v-if="openAction === f.id" class="action-row">
-            <td colspan="8">
+            <td colspan="9">
               <p class="action-text">{{ f.action.text }}</p>
               <span v-if="f.action.command" class="action-cmd">
                 <code class="mono">{{ f.action.command }}</code>
@@ -347,8 +453,12 @@ onMounted(() => {
 
   <!-- Snooze -->
   <Modal v-if="showSnoozeModal" label="Snooze finding" :footer="false" @close="showSnoozeModal = false">
-    <h2>Snooze {{ selectedFinding?.cve_id }}</h2>
-    <p class="subtitle">System: {{ selectedFinding?.system_name }} · Component: {{ selectedFinding?.component }}</p>
+    <h2 v-if="selectedFinding">Snooze {{ selectedFinding.cve_id }}</h2>
+    <h2 v-else-if="snoozeBulkIds.length">Snooze {{ snoozeBulkIds.length }} selected findings</h2>
+    <h2 v-else-if="snoozeGroupTarget">Snooze {{ snoozeGroupTarget.title }}</h2>
+    <p v-if="selectedFinding" class="subtitle">System: {{ selectedFinding.system_name }} · Component: {{ selectedFinding.component }}</p>
+    <p v-else-if="snoozeGroupTarget" class="subtitle">System: {{ snoozeGroupTarget.systemName }} · {{ fmt(snoozeGroupTarget.count) }} open findings</p>
+    <p v-else class="subtitle">Applies to all selected open findings.</p>
 
     <p v-if="snoozeError" class="message error">{{ snoozeError }}</p>
 
@@ -356,9 +466,13 @@ onMounted(() => {
       <fieldset>
         <legend>Applies to</legend>
         <label class="radio"><input v-model="snoozeScope" type="radio" name="snooze_scope" value="occurrence" />
-          only this occurrence ({{ selectedFinding?.system_name }}{{ selectedFinding?.target !== 'host' ? ', this image in any version' : '' }})</label>
+          <template v-if="selectedFinding">only this occurrence ({{ selectedFinding.system_name }}{{ selectedFinding.target !== 'host' ? ', this image in any version' : '' }})</template>
+          <template v-else>only these hosts / images</template>
+        </label>
         <label class="radio"><input v-model="snoozeScope" type="radio" name="snooze_scope" value="everywhere" />
-          everywhere: this CVE in {{ selectedFinding?.component }} on all systems, also new ones</label>
+          <template v-if="selectedFinding">everywhere: this CVE in {{ selectedFinding.component }} on all systems, also new ones</template>
+          <template v-else>everywhere: these CVEs and components on all systems, also new ones</template>
+        </label>
       </fieldset>
 
       <label>
@@ -393,6 +507,7 @@ onMounted(() => {
 .chk { display: inline-flex; align-items: center; gap: 0.25rem; font-size: 0.8125rem; color: var(--muted); white-space: nowrap; }
 .chk input { width: auto; margin: 0; }
 .badge-kev.exposed { color: var(--high); }
+.epss-high { color: var(--crit); font-weight: 600; }
 .filter-search {
   flex: 1; min-width: 220px; display: flex; flex-direction: row; align-items: center; gap: 0.5rem;
   padding: 0 0.75rem; border: 1px solid var(--line-strong); border-radius: var(--radius-pill); background: var(--surface); color: var(--muted);
@@ -420,4 +535,10 @@ td .truncate { max-width: 28ch; }
 .pager { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding-top: 1rem; margin-top: 0.5rem; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.8125rem; }
 .back { margin-bottom: 0.75rem; }
 .scope { margin: 0 0 0.75rem; }
+.header-actions { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.export-bar { display: inline-flex; gap: 0.25rem; }
+.export-bar a { text-decoration: none; }
+.bulk-bar { display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem 0.75rem; margin-bottom: 0.75rem; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--surface-2); font-size: 0.8125rem; }
+.sel-col { width: 28px; text-align: center; }
+.sel-col input { width: auto; margin: 0; }
 </style>

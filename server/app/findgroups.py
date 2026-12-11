@@ -172,10 +172,13 @@ def host_groups(s, system: System, base_stmt, statuses: dict[str, str], fixable_
             kind = target.split(":", 1)[0]
             key = f"{row.source}:{kind}"
             label = {"update": "Updates", "battery": "Batteries", "certificate": "TLS certificates", "config": "Settings",
-                     "app": "Apps", "backup": "Backups"}.get(kind, kind.capitalize())
+                     "app": "Apps", "backup": "Backups", "posture": "Security posture"}.get(kind, kind.capitalize())
             g = groups.get(key) or groups.setdefault(key, _empty(key, "device", label, row.source, ""))
             g["state"] = "manual"
-            g["text"] = APPLIANCE_TEXT.get((row.source, kind), "") or g["text"]
+            if kind == "posture":
+                g["text"] = "Review and harden these host and container configuration settings."
+            else:
+                g["text"] = APPLIANCE_TEXT.get((row.source, kind), "") or g["text"]
         _add(g, row)
 
     for g in groups.values():

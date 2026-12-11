@@ -678,6 +678,8 @@ def test_reclassifying_after_a_host_is_gone_creates_no_finding_for_it(ctx, pi_ho
 
 
 def test_backported_distro_packages_are_never_compared_but_critical_ones_alert(ctx, pi_host):
+    from app.briefing import set_notify_policy
+    set_notify_policy(ctx, {"early_warning_immediate": "high"})
     feed = TAILWORM.replace(b"Tailworm: 11 Tailscale Flaws", b"OpenSSH 10.1 fixes critical flaw")
     use(ctx, Claude(tool_input={**TAILWORM_FACTS, "products": [{"product": "OpenSSH", "affected": [
         {"introduced": "", "fixed": "10.1", "last_affected": ""}], "fixed_versions": ["10.1"]}]}))
@@ -726,6 +728,8 @@ def test_advisory_products_must_start_with_the_keyword(ai_product, keyword, want
 
 
 def test_teaser_without_rating_still_alerts_for_root_flaws(ctx, pi_host):
+    from app.briefing import set_notify_policy
+    set_notify_policy(ctx, {"early_warning_immediate": "high"})
     use(ctx, Claude(tool_input={**TAILWORM_FACTS, "severity": "unknown", "impact": "privilege_escalation",
                                 "products": [{"product": "Tailscale", "affected": [], "fixed_versions": []}]}))
     state = ew.run_pass(ctx, fetch=lambda url: ew.parse_feed(TAILWORM))
@@ -1284,8 +1288,10 @@ def test_miss_check_measures_lead_time_and_gaps(ctx, gitlab_host):
 
 
 def test_run_miss_check_stores_reports_and_survives_a_dead_source(ctx, gitlab_host):
+    from app.briefing import set_notify_policy
     from app.models import setting
 
+    set_notify_policy(ctx, {"digest_enabled": False})
     def down(since):
         raise ew.FeedError("GitHub advisories: HTTP 403")
     got = ew.run_miss_check(ctx, fetch=lambda url: ew.parse_kev(KEV) if url == ew.KEV_URL else [], advisories=down)

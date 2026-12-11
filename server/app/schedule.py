@@ -101,7 +101,8 @@ def start_side_passes(ctx: Context) -> None:
     from .earlywarning import run_pass
     from .products import refresh_versions
 
-    for name, fn in (("versions", refresh_versions), ("earlywarning", run_pass)):
+    for name, fn in (("versions", refresh_versions),
+                     ("earlywarning", lambda c: run_pass(c, from_daily_run=True))):
         threading.Thread(target=_safe, args=(fn, ctx, name), daemon=True, name=name).start()
 
 
@@ -223,10 +224,35 @@ def run_daily_job(ctx: Context) -> None:
     start_side_passes(ctx)
 
 
+def next_briefing_iso(ctx: Context) -> str | None:
+    from .briefing import get_notify_policy
+    npol = get_notify_policy(ctx)
+    if not npol["digest_enabled"]:
+        return None
+    tz = ZoneInfo(get_timezone(ctx))
+    now = datetime.fromtimestamp(ctx.clock(), tz=tz)
+    hour, minute = map(int, npol["digest_time"].split(":"))
+    nxt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if nxt <= now:
+        nxt += timedelta(days=1)
+    return nxt.astimezone(timezone.utc).isoformat()
+
+
+def _daily_briefing(ctx: Context) -> None:
+    from .briefing import send_daily_briefing
+
+    try:
+        send_daily_briefing(ctx)
+    except Exception:
+        log.exception("Daily briefing failed")
+
+
 def _maintenance(ctx: Context) -> None:
     try:
         advance_collecting_runs(ctx)
         expire_stale_jobs(ctx)
+        from .briefing import flush_quiet_events
+        flush_quiet_events(ctx)
         from sqlalchemy import delete
         from .models import EnrollmentToken, SessionRow
         now = ctx.clock()
@@ -253,8 +279,15 @@ def _release_sync(ctx: Context) -> None:
 def apply_schedule(scheduler: BackgroundScheduler, ctx: Context) -> None:
     sched = get_schedule(ctx)
     for job in scheduler.get_jobs():
-        if job.id in ("daily-scan", "short-scan") or job.id.startswith("early-warnings-"):
+        if job.id in ("daily-scan", "short-scan", "daily-briefing") or job.id.startswith("early-warnings-"):
             scheduler.remove_job(job.id)
+    # Morgen-Briefing zur eingestellten Uhrzeit
+    from .briefing import get_notify_policy
+    npol = get_notify_policy(ctx)
+    if npol["digest_enabled"]:
+        bh, bm = map(int, npol["digest_time"].split(":"))
+        scheduler.add_job(_daily_briefing, CronTrigger(hour=bh, minute=bm, timezone=ZoneInfo(get_timezone(ctx))),
+                          args=[ctx], id="daily-briefing", max_instances=1, coalesce=True, misfire_grace_time=3600)
     # KI-Frühwarnung zu den eingestellten Uhrzeiten; der vollständige Lauf stößt seine eigene an
     for i, t in enumerate(early_warning_times(ctx)):
         scheduler.add_job(_early_warnings, CronTrigger(hour=int(t[:2]), minute=int(t[3:]), timezone=ZoneInfo(get_timezone(ctx))),
@@ -335,6 +368,20 @@ class TimezoneIn(BaseModel):
     timezone: str
 
 
+class NotificationPolicyIn(BaseModel):
+    base_url: str = Field(default="", max_length=300)
+    digest_enabled: bool = True
+    digest_time: str = "08:00"
+    digest_skip_empty: bool = True
+    quiet_enabled: bool = False
+    quiet_start: str = "22:00"
+    quiet_end: str = "07:30"
+    alert_on_known_critical: bool = False
+    short_run_threshold: Literal["critical", "critical_with_fix", "high"] = "critical"
+    early_warning_immediate: Literal["exploited", "affected_high", "high", "all"] = "affected_high"
+    outage_cooldown_minutes: int = Field(default=10, ge=0, le=1440)
+
+
 def build_schedule_router(ctx: Context, guards: Guards) -> APIRouter:
     from fastapi import HTTPException
 
@@ -394,6 +441,32 @@ def build_schedule_router(ctx: Context, guards: Guards) -> APIRouter:
                       + (f", paused until {until}" if until else ""))
             s.commit()
         return {"ok": True}
+
+    @router.get("/notification-policy", dependencies=[Depends(guards.require_session)])
+    def read_notification_policy():
+        from .briefing import LAST_BRIEFING_KEY, get_notify_policy, pending_counts
+        with ctx.session_factory() as s:
+            last = setting(s, LAST_BRIEFING_KEY, raw=True)
+        return {**get_notify_policy(ctx), "next_briefing": next_briefing_iso(ctx),
+                "pending": pending_counts(ctx), "last_briefing": last}
+
+    @router.put("/notification-policy")
+    def write_notification_policy(body: NotificationPolicyIn, found=Depends(guards.require_admin)):
+        from .briefing import set_notify_policy
+        try:
+            merged = set_notify_policy(ctx, body.model_dump())
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        with ctx.session_factory() as s:
+            detail = (f"briefing {'on ' + merged['digest_time'] if merged['digest_enabled'] else 'off'}, "
+                      f"quiet {'on ' + merged['quiet_start'] + '-' + merged['quiet_end'] if merged['quiet_enabled'] else 'off'}, "
+                      f"short={merged['short_run_threshold']}, ew={merged['early_warning_immediate']}, "
+                      f"cooldown={merged['outage_cooldown_minutes']}m")
+            ctx.audit(s, found[0].username, "settings.notification_policy", detail)
+            s.commit()
+        if ctx.on_schedule_change:
+            ctx.on_schedule_change()
+        return {"ok": True, "policy": merged, "next_briefing": next_briefing_iso(ctx)}
 
     @router.get("/timezone", dependencies=[Depends(guards.require_session)])
     def read_timezone():

@@ -177,6 +177,8 @@ const HOST_KINDS = [
   { kind: 'proxmox', title: 'Proxmox VE', text: 'Read through the PVE API: version and updates per node, and which VMs and LXCs have no agent yet.' },
   { kind: 'synology', title: 'Synology DSM', text: 'Read through the DSM API: DSM update, storage pools, volumes and drives, packages. No script on the NAS.' },
   { kind: 'opnsense', title: 'OPNsense', text: 'Read through the OPNsense API: firmware updates, major upgrades, end of life, plugins.' },
+  { kind: 'pihole', title: 'Pi-hole', text: 'Read through the Pi-hole API (v6 or v5): Core/FTL/Web updates and DNS blocking state.' },
+  { kind: 'adguard', title: 'AdGuard Home', text: 'Read through the AdGuard Home API: version updates and DNS protection state.' },
   { kind: 'collector', title: 'Other device (collector script)', text: 'Linux servers, Unraid, UGREEN, Synology, OpenWrt …: a small cron script sends packages and containers. No agent, no commands.' },
 ]
 const addKind = ref(null)

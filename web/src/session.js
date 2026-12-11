@@ -27,6 +27,8 @@ export function clearSession() {
   setCsrf(null)
 }
 
+export const isAdmin = () => session.role === 'admin' || !session.role
+
 export async function refreshSession() {
   applyState(await api.get('/api/state'))
 }

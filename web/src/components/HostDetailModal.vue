@@ -31,6 +31,8 @@ const QUERIES = [
 ]
 const commands = ref([])
 const cmdError = ref('')
+const scanMsg = ref('')
+const scanningHost = ref(false)
 const copyState = ref('')
 const FINDINGS_MAX = 1000
 
@@ -72,6 +74,20 @@ const shortImage = (img) => (img || '').replace(/(sha256:[0-9a-f]{12})[0-9a-f]{5
 const versionOf = (c) => versions.value?.rows?.find((r) => r.containers.includes(c.name))
 const VERSION_BADGE = { current: 'ok', outdated: 'danger', 'newer-version': 'warning', unknown: 'danger', pending: 'neutral', local: 'neutral' }
 const VERSION_TEXT = { current: 'current', outdated: 'outdated', 'newer-version': 'newer version', unknown: 'not checkable', pending: 'queued', local: 'built locally' }
+
+async function rescanHost() {
+  scanningHost.value = true
+  cmdError.value = ''
+  scanMsg.value = ''
+  try {
+    const run = await api.post(`/api/systems/${props.systemId}/scan`, { fresh: true })
+    scanMsg.value = `Rescan #${run.id} started (${run.status}).`
+  } catch (e) {
+    cmdError.value = e.message
+  } finally {
+    scanningHost.value = false
+  }
+}
 
 async function acceptContainers() {
   if (!confirm('Use the containers running right now as the expected state of this host?')) return
@@ -192,6 +208,7 @@ useLive(['commands'], loadCommands)
         </div>
         <div class="head-tools">
           <span v-if="copyState" class="subtext" role="status">{{ copyState }}</span>
+          <a v-if="!windows && system.sbom_updated_at" :href="`/api/systems/${systemId}/sbom`" class="btn-sm" data-test="download-sbom" download>Download SBOM</a>
           <button type="button" class="btn-sm" data-test="copy-json" @click="copyJson">Copy as JSON</button>
         </div>
       </header>
@@ -213,11 +230,13 @@ useLive(['commands'], loadCommands)
           <span :class="['badge', system.online ? 'ok' : 'neutral']" :title="system.online ? 'Answers within seconds' : ''">{{ system.online ? 'Agent connected' : 'Agent not connected' }}</span>
         </div>
         <div class="cmd-bar">
-          <button class="btn-sm primary" @click="sendCommand('report_now')">Report now</button>
+          <button class="btn-sm primary" :disabled="scanningHost" data-test="rescan-host" @click="rescanHost">{{ scanningHost ? 'Starting…' : 'Rescan host' }}</button>
+          <button class="btn-sm" @click="sendCommand('report_now')">Report now</button>
           <button v-for="q in windows ? [] : QUERIES" :key="q.id" class="btn-sm secondary" @click="sendCommand('query', q.id)">{{ q.label }}</button>
           <button v-if="!windows" class="btn-sm btn-revoke" :disabled="busy(system)" title="Requires a passkey touch" @click="sendSigned('reboot')">{{ system.pending_action === 'reboot' ? 'Rebooting…' : 'Reboot host…' }}</button>
           <button v-if="system.agent_outdated" class="btn-sm" :disabled="busy(system)" title="Requires a passkey touch" @click="sendSigned('update_agent')">{{ system.pending_action === 'update_agent' ? 'Updating…' : `Update agent to v${update?.version}` }}</button>
         </div>
+        <p v-if="scanMsg" class="text-success" role="status">{{ scanMsg }}</p>
         <p v-if="busy(system)" class="subtext">{{ busyLabel(system) }} Other actions unlock when the agent reports back.</p>
         <p v-if="!system.online" class="subtext">Agent not connected right now (needs v0.7 or newer): commands expire after 5 minutes.</p>
         <p v-if="windows" class="subtext">The Windows agent only reports and updates itself: no reboot and no queries from here. An update needs a passkey touch, and the agent only accepts a release signed with this installation's key.</p>
@@ -320,8 +339,17 @@ useLive(['commands'], loadCommands)
           </thead>
           <tbody>
             <tr v-for="c in system.inventory.containers" :key="c.id">
-              <td class="strong name">{{ c.name }} <span v-if="c.runtime === 'podman'" class="badge neutral" title="Container runs under Podman">podman</span></td>
-              <td class="img"><code :title="c.image">{{ shortImage(c.image) }}</code></td>
+              <td class="strong name">
+                {{ c.name }}
+                <span v-if="c.runtime === 'podman'" class="badge neutral" title="Container runs under Podman">podman</span>
+                <span v-if="c.docker_socket" class="badge danger" title="Container mounts docker.sock / podman.sock">docker.sock</span>
+                <span v-if="c.privileged" class="badge warning" title="Container runs in --privileged mode">privileged</span>
+                <span v-if="c.network_mode === 'host'" class="badge neutral" title="Shares host network namespace">host-net</span>
+              </td>
+              <td class="img">
+                <code :title="c.image">{{ shortImage(c.image) }}</code>
+                <a v-if="c.image_id" :href="`/api/systems/${systemId}/images/${encodeURIComponent(c.image_id)}/sbom`" class="subtext sbom-link" title="Download CycloneDX SBOM for this image" download>SBOM</a>
+              </td>
               <td class="st"><span :class="['badge', containerState(c).cls]">{{ containerState(c).text }}</span></td>
               <td class="ver">
                 <template v-if="versionOf(c)">
@@ -346,6 +374,31 @@ useLive(['commands'], loadCommands)
         </table>
       </div>
       <p v-else class="empty">No Docker containers reported.</p>
+      </section>
+
+      <section v-if="!windows && system.inventory?.posture" class="host-section" data-test="posture">
+        <h3>Security posture</h3>
+        <dl class="spec">
+          <dt>Firewall</dt>
+          <dd>
+            <span :class="['badge', system.inventory.posture.firewall === 'on' ? 'ok' : system.inventory.posture.firewall === 'off' ? 'warning' : 'neutral']">
+              {{ system.inventory.posture.firewall || 'unknown' }}
+            </span>
+            <span v-if="system.inventory.posture.firewall_tool" class="of"> · {{ system.inventory.posture.firewall_tool }}</span>
+          </dd>
+          <dt v-if="system.inventory.posture.ssh_permit_root">SSH root login</dt>
+          <dd v-if="system.inventory.posture.ssh_permit_root">
+            <span :class="['badge', system.inventory.posture.ssh_permit_root === 'yes' ? 'warning' : 'ok']">{{ system.inventory.posture.ssh_permit_root }}</span>
+          </dd>
+          <dt v-if="system.inventory.posture.ssh_password_auth">SSH password auth</dt>
+          <dd v-if="system.inventory.posture.ssh_password_auth">
+            <span :class="['badge', system.inventory.posture.ssh_password_auth === 'yes' ? 'neutral' : 'ok']">{{ system.inventory.posture.ssh_password_auth }}</span>
+          </dd>
+          <dt>Automatic updates</dt>
+          <dd>
+            <span :class="['badge', system.inventory.posture.auto_updates === 'on' ? 'ok' : 'neutral']">{{ system.inventory.posture.auto_updates || 'unknown' }}</span>
+          </dd>
+        </dl>
       </section>
 
       <div class="host-section"><EarlyWarningWatch :system-id="systemId" /></div>

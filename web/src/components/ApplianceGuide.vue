@@ -111,6 +111,37 @@ const GUIDES = {
       ['Writes', 'none'],
     ],
   },
+  pihole: {
+    title: 'Pi-hole',
+    reads: ['Installed Core, FTL and Web versions and whether updates are available',
+      'Whether DNS blocking is enabled (medium finding if turned off)'],
+    steps: [
+      'For Pi-hole v6: Settings → Web interface / API → Configure app password, and copy the password.',
+      'For Pi-hole v5: Settings → API → Show API token.',
+      'Enter the address, e.g. <code>http://pihole.lan</code> or <code>https://pihole.lan</code>, and paste the password/token.',
+    ],
+    url: 'http://pihole.lan', secret: 'App password / API token',
+    api: [
+      ['Connection', 'HTTP(S) to Pi-hole (v6 REST API with v5 fallback; HTTPS certificate pinned when saved)'],
+      ['Requests', 'v6: POST/DELETE /api/auth, GET /api/info/version, GET /api/dns/blocking · v5: GET /admin/api.php?versions&status'],
+      ['Writes', 'none'],
+    ],
+  },
+  adguard: {
+    title: 'AdGuard Home',
+    reads: ['Installed AdGuard Home version and available updates',
+      'Whether DNS protection is enabled (medium finding if turned off)'],
+    steps: [
+      'Use your AdGuard Home web UI address (e.g. <code>http://adguard.lan:3000</code> or <code>https://adguard.lan</code>).',
+      'Enter the AdGuard Home username and password. LabLantern only reads status and version endpoints.',
+    ],
+    url: 'http://adguard.lan:3000', secret: 'Password', account: 'Username',
+    api: [
+      ['Connection', 'HTTP(S) to AdGuard Home (HTTPS certificate pinned when saved)'],
+      ['Requests', 'GET /control/status, POST /control/version.json (recheck_now: false)'],
+      ['Writes', 'none'],
+    ],
+  },
 }
 const g = GUIDES[props.kind]
 const form = reactive({ name: props.entry?.name || props.kind,

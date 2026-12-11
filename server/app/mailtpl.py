@@ -90,8 +90,16 @@ def rows(items: list[str]) -> str:
             f'style="margin-top:6px">{"".join(items)}</table>')
 
 
+def _cta(url: str, text: str) -> str:
+    if not url or not url.lower().startswith(("https://", "http://")):
+        return ""
+    return (f'<div style="margin-top:16px"><a href="{e(url)}" style="display:inline-block;padding:8px 14px;'
+            f'border-radius:8px;background:{SURFACE_2};border:1px solid {_mix("#ffffff", 16)};color:{TEXT};'
+            f'font-size:13px;font-weight:600;text-decoration:none">{e(text)} &rarr;</a></div>')
+
+
 def page(subject: str, headline: str, status: str, meta: str, lede: str, sections: list[str], top: str = "",
-         note: str = "") -> str:
+         note: str = "", base_url: str = "", cta: tuple[str, str] | None = None) -> str:
     """Kopfzeile mit Marke und Stufe, Kopfkarte mit Überschrift, Kurzfassung und optional `top` (Zahlen),
     darunter je Abschnitt eine Karte. Fußzeile: was der Lauf war und wo man die Kanäle einstellt.
 
@@ -99,7 +107,11 @@ def page(subject: str, headline: str, status: str, meta: str, lede: str, section
     preview = re.sub(r"<[^>]+>", "", lede) if lede else e(headline)
     lede = f'<p style="margin:8px 0 0;font-size:14px;line-height:1.5;color:{TEXT_2}">{lede}</p>' if lede else ""
     top = f'<div style="margin-top:18px">{top}</div>' if top else ""
+    cta_html = _cta(cta[0], cta[1]) if cta and cta[0] else ""
     foot = " · ".join(x for x in (meta, note) if x)
+    brand = link(f"{base_url}/", "LabLantern", TEXT_2) if base_url else "LabLantern"
+    settings_ref = (link(f"{base_url}/einstellungen?tab=alerts", "Settings → Alerts", MUTED)
+                    if base_url else "Settings → Alerts")
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark"><meta name="supported-color-schemes" content="dark"><title>{e(subject)}</title>
@@ -110,14 +122,14 @@ def page(subject: str, headline: str, status: str, meta: str, lede: str, section
 <tr><td align="center" style="padding:24px 10px 32px">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px">
 <tr><td style="padding:0 2px 12px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
-<td style="font-size:13px;font-weight:700;letter-spacing:-0.01em;color:{TEXT_2}">LabLantern</td>
+<td style="font-size:13px;font-weight:700;letter-spacing:-0.01em;color:{TEXT_2}">{brand}</td>
 <td align="right">{status}</td></tr></table></td></tr>
 <tr><td style="{CARD}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
 <td class="ll-pad" style="padding:22px 22px 22px">
 <h1 style="margin:0;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-0.02em;color:{TEXT}">{e(headline)}</h1>
-{lede}{top}</td></tr></table></td></tr>
+{lede}{top}{cta_html}</td></tr></table></td></tr>
 {''.join(sections)}
-<tr><td style="padding:14px 2px 0;font-size:12px;line-height:1.6;color:{MUTED}">{foot}{'<br>' if foot else ''}What each channel gets: Settings → Alerts</td></tr>
+<tr><td style="padding:14px 2px 0;font-size:12px;line-height:1.6;color:{MUTED}">{foot}{'<br>' if foot else ''}Manage notifications: {settings_ref}</td></tr>
 </table></td></tr></table></body></html>"""
 
 
@@ -234,7 +246,7 @@ def _tldr(info: dict[str, Any], per_new: dict) -> str:
     return " · ".join(bits) if bits else "Nothing new since the last run."
 
 
-def run_report_html(subject: str, info: dict[str, Any], max_findings: int) -> str:
+def run_report_html(subject: str, info: dict[str, Any], max_findings: int, *, base_url: str = "") -> str:
     label, color, headline = _tone(subject)
     summary = info.get("summary") or {}
     new = info.get("new_findings") or []
@@ -247,13 +259,16 @@ def run_report_html(subject: str, info: dict[str, Any], max_findings: int) -> st
             item(pill(st, c), e(what), e(detail), first=i == 0) for i, (st, c, what, detail) in enumerate(attention)]),
             len(attention)))
 
+    # Funde mit verfügbarem Fix stehen ganz oben, damit man sofort handeln kann
     pool = sorted((f for f in new if f["severity"] in ("kritisch", "hoch")),
-                  key=lambda f: (f["severity"] != "kritisch", not f.get("kev"), f["cve_id"]))
+                  key=lambda f: (not bool(f.get("fixed_version")), f["severity"] != "kritisch",
+                                 not f.get("kev"), f["cve_id"]))
     if pool:
         lines = [_finding(f, i == 0) for i, f in enumerate(pool[:max_findings])]
         if len(pool) > max_findings:
-            lines.append(item("", f'<span style="color:{MUTED};font-size:13px">'
-                                  f'{len(pool) - max_findings:,} more in the web UI</span>'))
+            more_txt = f"{len(pool) - max_findings:,} more in LabLantern"
+            more_html = link(f"{base_url}/funde", more_txt, MUTED) if base_url else e(more_txt)
+            lines.append(item("", f'<span style="color:{MUTED};font-size:13px">{more_html}</span>'))
         sections.append(section("New critical and high", rows(lines), len(pool)))
 
     ew = info.get("early_warnings") or {}
@@ -279,8 +294,11 @@ def run_report_html(subject: str, info: dict[str, Any], max_findings: int) -> st
         nxt = min((x["until"] for x in snoozed.get("items") or [] if x.get("until")), default=None)
         notes.append(_plural(snoozed["count"], "finding") + " snoozed" + (f" (next ends {nxt})" if nxt else ""))
     meta = f'Run #{info["run_id"]} ({e(info.get("trigger", "manual"))})'
+    cta_path = "/laeufe" if (info.get("error") or not info.get("canary_ok", True)) else "/funde"
+    cta_label = "Inspect run" if cta_path == "/laeufe" else "Review findings"
+    cta = (f"{base_url}{cta_path}", cta_label) if base_url else None
     return page(subject, headline, badge(label, color), meta, _tldr(info, per_new), sections,
-                top=_severity_row(summary, per_new), note=e(" · ".join(notes)))
+                top=_severity_row(summary, per_new), note=e(" · ".join(notes)), base_url=base_url, cta=cta)
 
 
 # --- Frühwarnung --------------------------------------------------------------------------------------------------
@@ -334,7 +352,7 @@ def _advisory(w: dict, with_title: bool = True) -> str:
     return section("", f'{" ".join(tags)}{title}{where}{steps}{mitig}{source}')
 
 
-def early_warning_html(subject: str, items: list[dict], systems: list[str], more: int) -> str:
+def early_warning_html(subject: str, items: list[dict], systems: list[str], more: int, *, base_url: str = "") -> str:
     """items: je Meldung title, link, status, exploited (bool), severity, detail, actions, mitigations."""
     n = len(items) + more
     single = n == 1
@@ -353,8 +371,9 @@ def early_warning_html(subject: str, items: list[dict], systems: list[str], more
     if more:
         sections.append(section("", f'<div style="padding-bottom:8px;font-size:13px;color:{MUTED}">'
                                     f'{more} more under Early warnings</div>'))
+    cta = (f"{base_url}/fruehwarnungen", "Open early warnings") if base_url else None
     return page(subject, headline, badge("Early warning", color), _plural(n, "advisory", "advisories"),
-                " · ".join(lede), sections)
+                " · ".join(lede), sections, base_url=base_url, cta=cta)
 
 
 # --- Kurze Alarme (Ausfall, Störung, Abdeckung) ------------------------------------------------------------------
@@ -375,7 +394,17 @@ def _row_pill(kind: str, text: str) -> str:
     return pill(*ROW_PILL.get(kind, ("NOTE", INFO)))
 
 
-def notice_html(subject: str, body: str, kind: str) -> str:
+NOTICE_CTA = {
+    "outage": ("/gesundheit", "Open health monitor"),
+    "service": ("/fruehwarnungen", "Check early warnings"),
+    "coverage": ("/fruehwarnungen", "View coverage"),
+    "alert": ("/funde", "Review findings"),
+    "early_warning": ("/fruehwarnungen", "Open early warnings"),
+    "report": ("/", "Open overview"),
+}
+
+
+def notice_html(subject: str, body: str, kind: str, *, base_url: str = "") -> str:
     """Rahmen für Meldungen ohne eigene Vorlage: der erste Absatz wird die Kurzfassung, „- “-Zeilen Einträge mit
     Etikett, eingerückte Zeilen deren Details, „Titel:“-Zeilen ein eigener Abschnitt."""
     label, color = NOTICE_TONES.get(kind, ("Notice", INFO))
@@ -410,4 +439,147 @@ def notice_html(subject: str, body: str, kind: str) -> str:
         # Eine einzelne Liste ohne Titel gehört in die Kopfkarte: eine Meldung, eine Karte
         top, groups = rows(groups[0][1]), []
     blocks = [section(title, rows(lines), len(lines) if len(lines) > 1 else "") for title, lines in groups]
-    return page(subject, headline, badge(label, color), "", lede, blocks, top=top, note=e(" ".join(tail)))
+    path, cta_label = NOTICE_CTA.get(kind, ("/", "Open LabLantern"))
+    cta = (f"{base_url}{path}", cta_label) if base_url else None
+    return page(subject, headline, badge(label, color), "", lede, blocks, top=top, note=e(" ".join(tail)),
+                base_url=base_url, cta=cta)
+
+
+# --- Morgen-Briefing (Digest) -------------------------------------------------------------------------------------
+
+def _delta_strip(actionable: int, resolved: int, advisories: int) -> str:
+    """Dreier-Zeile für das Morgen-Briefing: Handlungsbedarf, behoben (Fortschritt), Frühwarnungen."""
+    tiles = [
+        ("Action needed", actionable, HIGH if actionable else MUTED, "new with fix" if actionable else "none"),
+        ("Resolved", resolved, OK if resolved else MUTED, "fixed since last" if resolved else "unchanged"),
+        ("Advisories", advisories, CRIT if advisories else MUTED, "to review" if advisories else "none"),
+    ]
+    cells = []
+    for title, count, color, sub in tiles:
+        cells.append(f'<td class="ll-cell" width="33%" valign="top" style="padding:10px 12px;background:{SURFACE_2};'
+                     f'border-radius:8px"><div style="font-size:12px;color:{MUTED}">{title}</div>'
+                     f'<div style="font-size:24px;line-height:1.2;font-weight:650;letter-spacing:-0.02em;color:{color};'
+                     f'font-variant-numeric:tabular-nums">{count:,}</div>'
+                     f'<div style="font-size:12px;color:{MUTED}">{sub}</div></td>')
+    gap = '<td class="ll-gap" width="6" style="font-size:0">&nbsp;</td>'
+    return (f'<table class="ll-sev" role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"><tr>'
+            f'{gap.join(cells)}</tr></table>')
+
+
+def briefing_html(subject: str, data: dict[str, Any], max_findings: int) -> str:
+    """Ruhiges Morgen- oder Wochen-Briefing: führt mit Handlungsbedarf (Funde mit Fix) und Erfolgen (behoben),
+    hängt Frühwarnungen, Ruhezeit-Meldungen und Abdeckungsprüfung sauber an."""
+    base_url = data.get("base_url") or ""
+    summary = data.get("summary") or {}
+    new_findings = data.get("new_findings") or []
+    warnings = data.get("warnings") or []
+    quiet_notices = data.get("quiet_notices") or []
+    coverage_notes = data.get("coverage_notes") or []
+    resolved = int(data.get("resolved_count") or 0)
+    is_weekly = data.get("period") == "weekly"
+
+    fixable = sorted(
+        (f for f in new_findings if f.get("severity") in ("kritisch", "hoch") and f.get("fixed_version")),
+        key=lambda f: (f["severity"] != "kritisch", not f.get("kev"), f["cve_id"]),
+    )
+    no_fix = sorted(
+        (f for f in new_findings if f.get("severity") in ("kritisch", "hoch") and not f.get("fixed_version")),
+        key=lambda f: (f["severity"] != "kritisch", not f.get("kev"), f["cve_id"]),
+    )
+
+    has_action = bool(fixable or warnings or data.get("system_errors") or data.get("snooze_ended"))
+    if data.get("system_errors") or any(f["severity"] == "kritisch" for f in fixable):
+        tone_label, tone_color = "Action needed", CRIT
+    elif has_action:
+        tone_label, tone_color = ("Weekly briefing" if is_weekly else "Briefing"), HIGH
+    else:
+        tone_label, tone_color = ("Weekly · All clear" if is_weekly else "All quiet"), OK
+
+    headline = "Weekly briefing" if is_weekly else "Morning briefing"
+    lede_bits = []
+    if fixable:
+        lede_bits.append(f"{_strong(str(len(fixable)))} new with a fix available")
+    if no_fix:
+        lede_bits.append(f"{_strong(str(len(no_fix)))} awaiting upstream fix")
+    if warnings:
+        lede_bits.append(f"{_strong(str(len(warnings)))} {'advisory' if len(warnings) == 1 else 'advisories'}")
+    if resolved:
+        lede_bits.append(f'<span style="color:{OK};font-weight:600">{resolved:,} resolved</span>')
+    if quiet_notices:
+        lede_bits.append(f"{_strong(str(len(quiet_notices)))} held overnight")
+    lede = " · ".join(lede_bits) if lede_bits else "Everything is calm — nothing new since the last briefing."
+
+    sections = []
+
+    # 1. Fehler / abgelaufene Snoozes
+    attn = []
+    for name, err in data.get("system_errors") or []:
+        attn.append(("SKIPPED", CRIT, name, "not checked: " + err))
+    for x in data.get("snooze_ended") or []:
+        attn.append(("BACK", HIGH, f'{x["cve_id"]} on {x["system_name"]}', f'snooze ended: {x["end_reason"]}'))
+    if attn:
+        sections.append(section("Needs attention", rows([
+            item(pill(st, c), e(what), e(detail), first=i == 0) for i, (st, c, what, detail) in enumerate(attn)]),
+            len(attn)))
+
+    # 2. Neue Funde mit Fix (sofort umsetzbar)
+    if fixable:
+        lines = [_finding(f, i == 0) for i, f in enumerate(fixable[:max_findings])]
+        if len(fixable) > max_findings:
+            more_txt = f"{len(fixable) - max_findings:,} more in LabLantern"
+            more_html = link(f"{base_url}/funde", more_txt, MUTED) if base_url else e(more_txt)
+            lines.append(item("", f'<span style="color:{MUTED};font-size:13px">{more_html}</span>'))
+        sections.append(section("Action needed · fix available", rows(lines), len(fixable)))
+
+    # 3. Neue Funde ohne Fix
+    if no_fix:
+        cap = max(5, max_findings // 2)
+        lines = [_finding(f, i == 0) for i, f in enumerate(no_fix[:cap])]
+        if len(no_fix) > cap:
+            lines.append(item("", f'<span style="color:{MUTED};font-size:13px">'
+                                  f'{len(no_fix) - cap:,} more awaiting upstream fix</span>'))
+        sections.append(section("Tracking · no fix yet", rows(lines), len(no_fix)))
+
+    # 4. Frühwarnungen (vollständige Karten mit Befehlen)
+    for w in warnings[:8]:
+        sections.append(_advisory(w, with_title=True))
+    if len(warnings) > 8:
+        sections.append(section("", f'<div style="padding-bottom:8px;font-size:13px;color:{MUTED}">'
+                                    f'+{len(warnings) - 8} more under Early warnings</div>'))
+
+    # 5. Während der Ruhezeit zurückgehaltene Meldungen
+    if quiet_notices:
+        lines = [item(pill(q["kind"].upper()[:8], HIGH), e(q["title"]), e(q["summary"][:200]), first=i == 0)
+                 for i, q in enumerate(quiet_notices[:10])]
+        sections.append(section("Held during quiet hours", rows(lines), len(quiet_notices)))
+
+    # 6. Abdeckungsprüfung (KEV / GHSA)
+    if coverage_notes:
+        cov_rows = []
+        for cn in coverage_notes:
+            for r in (cn.get("gaps") or [])[:8]:
+                cov_rows.append(item(pill(r["status"].upper()[:10], CRIT if r["status"] == "missed" else WARN),
+                                     e(f"{r['cve']} {r['title']}"), first=len(cov_rows) == 0))
+            for a in (cn.get("possible") or [])[:6]:
+                cov_rows.append(item(pill("CHECK", WARN),
+                                     link(a.get("url", ""), f"{a['id']} {', '.join(a.get('products') or [])}"),
+                                     e(a.get("summary", "")), first=len(cov_rows) == 0))
+        if cov_rows:
+            sections.append(section("Early warning coverage check", rows(cov_rows), len(cov_rows)))
+
+    # Kompakte Gesamtübersicht als Fußnote (kein täglicher Zahlen-Lärm)
+    notes = [f"open totals: {summary.get('kritisch', 0)} critical · {summary.get('hoch', 0)} high · "
+             f"{summary.get('mittel', 0)} medium"]
+    if data.get("coverage_percent") is not None:
+        notes.append(f"coverage {data['coverage_percent']} %")
+    snoozed = data.get("snoozed") or {}
+    if snoozed.get("count"):
+        notes.append(_plural(snoozed["count"], "finding") + " snoozed")
+    meta = f"Run #{data['run_id']}" if data.get("run_id") else "LabLantern"
+    top = (_severity_row(summary, data.get("per_new") or {}) if is_weekly
+           else _delta_strip(len(fixable), resolved, len(warnings)))
+    cta_path = "/funde" if (fixable or no_fix) else ("/fruehwarnungen" if warnings else "/")
+    cta_label = "Review findings" if cta_path == "/funde" else ("Open early warnings" if cta_path == "/fruehwarnungen" else "Open overview")
+    cta = (f"{base_url}{cta_path}", cta_label) if base_url else None
+    return page(subject, headline, badge(tone_label, tone_color), meta, lede, sections,
+                top=top, note=e(" · ".join(notes)), base_url=base_url, cta=cta)

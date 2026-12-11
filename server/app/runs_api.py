@@ -1,8 +1,11 @@
+import csv
+import io
 import json
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.orm import aliased
@@ -10,14 +13,18 @@ from sqlalchemy.orm import aliased
 from .context import Context
 from .guards import Guards
 from .models import CoverageExclusion, Finding, ScanRun, Snooze, System, SystemScanResult
-from .scanrun import ScanAlreadyActive, enqueue_scan_run, request_scan_run
-from .snooze import apply_snoozes, create_exclusion, create_snooze
+from .scanrun import IMAGE_ID, ScanAlreadyActive, enqueue_scan_run, image_sbom_path, request_host_scan, request_scan_run, sbom_path
+from .snooze import apply_snoozes, create_exclusion, create_snooze, target_key
 
 
 class TriggerIn(BaseModel):
     # full: Agenten um frische Daten bitten, scannen, dazu Produktstände und KI-Frühwarnung (wie der tägliche Lauf)
     # latest: sofort mit den zuletzt automatisch gemeldeten Agentendaten scannen und bewerten (wie der Kurzlauf)
     mode: Literal["full", "latest"] = "full"
+
+
+class HostScanIn(BaseModel):
+    fresh: bool = True
 
 
 class SnoozeIn(BaseModel):
@@ -32,6 +39,15 @@ class SnoozeKeyIn(SnoozeIn):
     component: str = Field(min_length=1, max_length=300)
     system_id: int | None = None
     target: str = Field(default="host", max_length=300)
+
+
+class BulkSnoozeIn(SnoozeIn):
+    """Mehrere Funde auf einmal zurückstellen (Auswahl aus der Liste oder eine Gruppe je Host/Ziel)."""
+    finding_ids: list[int] = Field(default_factory=list, max_length=500)
+    system_id: int | None = None
+    target: str | None = Field(default=None, max_length=300)
+    severity: str | None = None
+    has_fix: bool | None = None
 
 
 class ExclusionIn(BaseModel):
@@ -67,6 +83,13 @@ def fixable_now():
 
 
 def run_to_dict(r: ScanRun) -> dict:
+    diff = _loads(getattr(r, "diff_json", "{}") or "{}")
+    diff_summary = {
+        "new_count": diff.get("new_count", 0),
+        "resolved_count": diff.get("resolved_count", 0),
+        "reopened_count": diff.get("reopened_count", 0),
+        "changed_count": diff.get("changed_count", 0),
+    } if diff else None
     return {
         "id": r.id,
         "started_at": r.started_at.isoformat(),
@@ -81,6 +104,7 @@ def run_to_dict(r: ScanRun) -> dict:
         "archive_status": r.archive_status,
         "config_version": r.config_version,
         "summary_counts": _loads(r.summary_counts),
+        "diff_summary": diff_summary,
     }
 
 
@@ -98,15 +122,17 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
             system_id: int | None = Query(None),
             status: str = Query("open"),
             q: str | None = Query(None, max_length=100),
-            source: str | None = Query(None, pattern=r"^(grype|osv|both|registry|eol|ai|npm|scanner|products|appliances|truenas|homeassistant|proxmox|synology|opnsense)$"),
+            source: str | None = Query(None, pattern=r"^(grype|osv|both|registry|eol|ai|npm|posture|scanner|products|appliances|truenas|homeassistant|proxmox|synology|opnsense|pihole|adguard)$"),
             kev: bool | None = Query(None),
             exposed: bool | None = Query(None),
             has_fix: bool | None = Query(None),
             fixable: bool | None = Query(None),
             target: str | None = Query(None, max_length=300),
+            min_epss: float | None = Query(None, ge=0.0, le=1.0),
         ):
             self.severity, self.system_id, self.status, self.q, self.source = severity, system_id, status, q, source
             self.kev, self.exposed, self.has_fix, self.fixable, self.target = kev, exposed, has_fix, fixable, target
+            self.min_epss = min_epss
 
         def apply(self, stmt):
             if self.status != "all":
@@ -119,7 +145,7 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
                 stmt = stmt.where(Finding.target == self.target)
             from .coverage import SCANNER_SOURCES
             groups = {"scanner": SCANNER_SOURCES, "products": ("registry", "eol"),
-                      "appliances": ("truenas", "homeassistant", "proxmox", "synology", "opnsense")}
+                      "appliances": ("truenas", "homeassistant", "proxmox", "synology", "opnsense", "pihole", "adguard")}
             if self.source:
                 stmt = stmt.where(Finding.source.in_(groups.get(self.source, (self.source,))))
             if self.kev is not None:
@@ -130,6 +156,8 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
                 stmt = stmt.where((Finding.fixed_version != "") if self.has_fix else (Finding.fixed_version == ""))
             if self.fixable is not None:
                 stmt = stmt.where(fixable_now() if self.fixable else ~fixable_now())
+            if self.min_epss is not None:
+                stmt = stmt.where(Finding.epss_score >= self.min_epss)
             if self.q and self.q.strip():
                 escaped = self.q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 like = f"%{escaped}%"
@@ -164,6 +192,7 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
     def list_findings(
         response: Response,
         flt: FindingFilters = Depends(),
+        sort: Literal["severity", "epss", "cvss", "newest"] = Query("severity"),
         limit: int = Query(200, ge=1, le=1000),
         offset: int = Query(0, ge=0),
         _found=Depends(guards.require_session),
@@ -173,8 +202,13 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
             total = s.scalar(select(func.count()).select_from(stmt.subquery()))
             response.headers["X-Total-Count"] = str(total)
             rank = case({"kritisch": 0, "hoch": 1, "mittel": 2}, value=Finding.severity, else_=3)
-            rows = s.execute(stmt.order_by(rank, Finding.kev.desc(), Finding.cvss_score.desc(), Finding.id.desc())
-                             .limit(limit).offset(offset)).all()
+            order = {
+                "severity": (rank, Finding.kev.desc(), Finding.cvss_score.desc(), Finding.epss_score.desc(), Finding.id.desc()),
+                "epss": (Finding.epss_score.desc(), rank, Finding.cvss_score.desc(), Finding.id.desc()),
+                "cvss": (Finding.cvss_score.desc(), rank, Finding.epss_score.desc(), Finding.id.desc()),
+                "newest": (Finding.created_at.desc(), Finding.id.desc()),
+            }[sort]
+            rows = s.execute(stmt.order_by(*order).limit(limit).offset(offset)).all()
             from .findgroups import image_statuses
             from .products import load_state
             from .recommend import recommend
@@ -216,6 +250,157 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
             if not finding or finding.status == "resolved":
                 raise HTTPException(404, "Finding not found")
             return {"ok": True, "id": _create(s, finding, body, found[0])}
+
+    @router.post("/findings/snooze-bulk")
+    def snooze_bulk(body: BulkSnoozeIn, found=Depends(guards.require_admin)):
+        if not body.finding_ids and not (body.system_id and body.target):
+            raise HTTPException(422, "Provide finding_ids or system_id and target")
+        now = datetime.now(timezone.utc)
+        until_dt = _until(body.until)
+        with ctx.session_factory() as s:
+            stmt = select(Finding).where(Finding.status == "open")
+            if body.finding_ids:
+                stmt = stmt.where(Finding.id.in_(body.finding_ids))
+            else:
+                stmt = stmt.where(Finding.system_id == body.system_id, Finding.target == body.target)
+                if body.severity:
+                    stmt = stmt.where(Finding.severity == body.severity)
+                if body.has_fix is not None:
+                    stmt = stmt.where((Finding.fixed_version != "") if body.has_fix else (Finding.fixed_version == ""))
+            rows = list(s.scalars(stmt.limit(500)))
+            if not rows:
+                raise HTTPException(404, "No open findings match")
+            seen_keys = set()
+            created = 0
+            for f in rows:
+                dedup = (f.cve_id, f.component) if body.scope == "everywhere" else (f.cve_id, f.component, f.system_id, target_key(f.target))
+                if dedup in seen_keys:
+                    continue
+                seen_keys.add(dedup)
+                try:
+                    create_snooze(s, f, body.scope, until_dt, body.reason, found[0].username, now)
+                except ValueError as e:
+                    raise HTTPException(422, str(e)) from None
+                created += 1
+            apply_snoozes(s, now)
+            s.commit()
+            return {"ok": True, "created": created, "affected": len(rows)}
+
+    @router.get("/findings/export")
+    def export_findings(
+        format: Literal["csv", "json", "sarif"] = Query("csv"),
+        flt: FindingFilters = Depends(),
+        _found=Depends(guards.require_session),
+    ):
+        with ctx.session_factory() as s:
+            stmt = flt.apply(select(Finding, System.name.label("system_name")).join(System, Finding.system_id == System.id))
+            rank = case({"kritisch": 0, "hoch": 1, "mittel": 2}, value=Finding.severity, else_=3)
+            rows = s.execute(stmt.order_by(rank, Finding.kev.desc(), Finding.cvss_score.desc(), Finding.id.desc())
+                             .limit(10_000)).all()
+        items = [
+            {
+                "id": f.id, "severity": f.severity, "cve_id": f.cve_id, "component": f.component,
+                "installed_version": f.installed_version, "fixed_version": f.fixed_version,
+                "system_name": name, "target": f.target, "cvss_score": f.cvss_score,
+                "epss_score": f.epss_score, "kev": f.kev, "internet_exposed": f.internet_exposed,
+                "source": f.source, "status": f.status, "title": f.title,
+                "created_at": f.created_at.isoformat() if f.created_at else "",
+            }
+            for f, name in rows
+        ]
+        if format == "json":
+            return Response(
+                content=json.dumps(items, indent=2),
+                media_type="application/json",
+                headers={"Content-Disposition": 'attachment; filename="lablantern-findings.json"'},
+            )
+        if format == "csv":
+            buf = io.StringIO()
+            cols = ["severity", "cve_id", "component", "installed_version", "fixed_version", "system_name",
+                    "target", "cvss_score", "epss_score", "kev", "internet_exposed", "source", "status", "title", "created_at"]
+            w = csv.writer(buf)
+            w.writerow(cols)
+            for it in items:
+                row = []
+                for c in cols:
+                    v = it[c]
+                    if isinstance(v, str) and v and v[0] in ("=", "+", "-", "@", "\t", "\r"):
+                        v = "'" + v
+                    row.append(v)
+                w.writerow(row)
+            return Response(
+                content=buf.getvalue(),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="lablantern-findings.csv"'},
+            )
+        # SARIF 2.1.0
+        sarif_lvl = {"kritisch": "error", "hoch": "error", "mittel": "warning", "info": "note"}
+        rules_map = {}
+        results = []
+        for it in items:
+            rid = it["cve_id"]
+            if rid not in rules_map:
+                rules_map[rid] = {
+                    "id": rid,
+                    "shortDescription": {"text": it["title"] or rid},
+                    "properties": {"cvss": it["cvss_score"], "epss": it["epss_score"], "kev": it["kev"]},
+                }
+            results.append({
+                "ruleId": rid,
+                "level": sarif_lvl.get(it["severity"], "note"),
+                "message": {
+                    "text": f"{it['component']} {it['installed_version']} on {it['system_name']} ({it['target']})"
+                            + (f" — fix: {it['fixed_version']}" if it["fixed_version"] else ""),
+                },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": f"{it['system_name']}/{it['target']}"},
+                    }
+                }],
+                "properties": {
+                    "severity": it["severity"], "component": it["component"],
+                    "installed_version": it["installed_version"], "fixed_version": it["fixed_version"],
+                    "internet_exposed": it["internet_exposed"], "kev": it["kev"],
+                    "cvss_score": it["cvss_score"], "epss_score": it["epss_score"], "source": it["source"],
+                },
+            })
+        sarif = {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{"tool": {"driver": {"name": "LabLantern", "rules": list(rules_map.values())}}, "results": results}],
+        }
+        return Response(
+            content=json.dumps(sarif, indent=2),
+            media_type="application/sarif+json",
+            headers={"Content-Disposition": 'attachment; filename="lablantern-findings.sarif"'},
+        )
+
+    @router.get("/systems/{system_id}/sbom")
+    def download_host_sbom(system_id: int, _found=Depends(guards.require_session)):
+        with ctx.session_factory() as s:
+            sys = s.get(System, system_id)
+            if sys is None:
+                raise HTTPException(404, "System not found")
+            safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in sys.name) or f"system-{system_id}"
+        p = sbom_path(ctx, system_id)
+        if not p.is_file():
+            raise HTTPException(404, "No SBOM stored for this system")
+        return FileResponse(p, media_type="application/vnd.cyclonedx+json", filename=f"{safe_name}-host.cdx.json")
+
+    @router.get("/systems/{system_id}/images/{image_id:path}/sbom")
+    def download_image_sbom(system_id: int, image_id: str, _found=Depends(guards.require_session)):
+        if not IMAGE_ID.match(image_id):
+            raise HTTPException(422, "Invalid image digest")
+        with ctx.session_factory() as s:
+            sys = s.get(System, system_id)
+            if sys is None:
+                raise HTTPException(404, "System not found")
+            safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in sys.name) or f"system-{system_id}"
+        p = image_sbom_path(ctx, system_id, image_id)
+        if not p.is_file():
+            raise HTTPException(404, "No SBOM stored for this image")
+        short = image_id.removeprefix("sha256:")[:12]
+        return FileResponse(p, media_type="application/vnd.cyclonedx+json", filename=f"{safe_name}-{short}.cdx.json")
 
     @router.post("/snoozes")
     def snooze_by_key(body: SnoozeKeyIn, found=Depends(guards.require_admin)):
@@ -327,7 +512,7 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
                 select(SystemScanResult, System.name).join(System, System.id == SystemScanResult.system_id)
                 .where(SystemScanResult.run_id == run_id).order_by(System.name)
             ).all()
-            return {**run_to_dict(run), "systems": [
+            return {**run_to_dict(run), "diff": _loads(getattr(run, "diff_json", "{}") or "{}"), "systems": [
                 {"system_id": r.system_id, "system_name": name, "status": r.status, "error": r.error,
                  "findings_count": r.findings_count, "image_errors": _loads(r.image_errors)} for r, name in rows
             ]}
@@ -349,5 +534,24 @@ def build_runs_router(ctx: Context, guards: Guards) -> APIRouter:
                       f"Manual {'full' if mode == 'full' else 'latest-data'} scan run #{run.id} queued")
             s.commit()
         return {"ok": True, "run_id": run.id, "status": run.status, "mode": mode}
+
+    @router.post("/systems/{system_id}/scan")
+    def trigger_host_scan(system_id: int, body: HostScanIn | None = None, found=Depends(guards.require_admin)):
+        user, _ = found
+        fresh = body.fresh if body else True
+        try:
+            run = request_host_scan(ctx, system_id, fresh=fresh)
+        except ScanAlreadyActive:
+            raise HTTPException(409, "A scan is already running") from None
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from None
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from None
+        with ctx.session_factory() as s:
+            sys = s.get(System, system_id)
+            ctx.audit(s, user.username, "run.host_queued",
+                      f"Single-host rescan #{run.id} for {sys.name if sys else system_id} ({'fresh' if fresh else 'latest'})")
+            s.commit()
+        return run_to_dict(run)
 
     return router

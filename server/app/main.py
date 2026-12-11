@@ -20,7 +20,9 @@ from .appliances import build_appliances_router
 from .configdoc import build_config_router
 from .integrity import build_integrity_router
 from .connectors import build_connectors_router
+from .caddy import build_caddy_router
 from .cftunnel import build_cftunnel_router
+from .tailscale import build_tailscale_router
 from .collector_api import build_collector_router
 from .routerforwards import build_routerforwards_router
 from .traefik import build_traefik_router
@@ -145,6 +147,7 @@ def create_app(settings: Settings, clock: Callable[[], float] = time.time) -> Fa
         build_releases_router(ctx, guards), build_watchdog_router(ctx, guards), build_connectors_router(ctx, guards),
         build_appliances_router(ctx, guards), build_integrity_router(ctx, guards), build_versions_router(ctx, guards),
         build_earlywarning_router(ctx, guards), build_fritzbox_router(ctx, guards), build_cftunnel_router(ctx, guards),
+        build_caddy_router(ctx, guards), build_tailscale_router(ctx, guards),
         build_traefik_router(ctx, guards), build_health_router(ctx, guards, health),
         build_collector_router(ctx, guards), build_routerforwards_router(ctx, guards),
     ]

@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { api } from '../api.js'
 import { KINDS } from '../health.js'
+import { fmtDateTime } from '../time.js'
 import HealthMonitorForm from './HealthMonitorForm.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -26,15 +27,17 @@ function saved() {
   editing.value = undefined
   emit('changed')
 }
-async function pause(m) {
+async function pause(m, durationMinutes = null) {
   message.value = null
   try {
-    await api.post(`/api/health/monitors/${m.id}/pause`, { paused: !m.paused })
+    const body = m.paused ? { paused: false } : { paused: true, ...(durationMinutes ? { duration_minutes: durationMinutes } : {}) }
+    await api.post(`/api/health/monitors/${m.id}/pause`, body)
     emit('changed')
   } catch (e) {
     message.value = { kind: 'error', text: e.message }
   }
 }
+const pauseLabel = (m) => (m.paused_until ? `Paused until ${fmtDateTime(new Date(m.paused_until * 1000).toISOString())}` : 'Paused')
 async function remove(m) {
   if (!confirm(`Stop monitoring ${m.name}? Its history is deleted too.`)) return
   message.value = null
@@ -74,10 +77,20 @@ const fritzStatus = computed(() => (props.options.fritz ? { tone: 'ok', text: 'C
     <SettingsSection title="From Systems" :count="agents.length" hint="added and removed with the agent or connector">
       <SettingsList :empty="!agents.length" empty-text="Nothing under Systems yet. Approved agents and connected devices (TrueNAS, Home Assistant) appear here on their own.">
         <SettingsEntry v-for="m in agents" :key="m.id" :icon="m.source === 'connector' ? 'package' : 'shield'" :title="m.name" :meta="meta(m)">
-          <template #badge><StateBadge :state="m.state" /><span class="badge neutral">{{ m.source === 'connector' ? 'Connector' : 'Agent' }}</span><span v-if="m.critical" class="badge warning">Critical</span></template>
+          <template #badge>
+            <StateBadge :state="m.state" />
+            <span v-if="m.paused" class="badge neutral">{{ pauseLabel(m) }}</span>
+            <span v-if="m.in_maintenance" class="badge neutral">Maintenance: {{ m.in_maintenance }}</span>
+            <span class="badge neutral">{{ m.source === 'connector' ? 'Connector' : 'Agent' }}</span>
+            <span v-if="m.critical" class="badge warning">Critical</span>
+          </template>
           <template #actions>
             <button type="button" class="btn-sm" @click="editing = m"><Icon name="settings" :size="14" />Checks</button>
-            <button type="button" class="btn-sm" @click="pause(m)">{{ m.paused ? 'Resume' : 'Pause' }}</button>
+            <template v-if="!m.paused">
+              <button type="button" class="btn-sm" title="Pause for 1 hour" @click="pause(m, 60)">Pause 1h</button>
+              <button type="button" class="btn-sm" @click="pause(m)">Pause</button>
+            </template>
+            <button v-else type="button" class="btn-sm" @click="pause(m)">Resume</button>
           </template>
         </SettingsEntry>
       </SettingsList>
@@ -86,11 +99,20 @@ const fritzStatus = computed(() => (props.options.fritz ? { tone: 'ok', text: 'C
     <SettingsSection title="Other hosts and services" :count="manual.length">
       <SettingsList :empty="!manual.length" empty-text="Nothing added yet – e.g. a NAS, the router, a DNS server or a phone.">
         <SettingsEntry v-for="m in manual" :key="m.id" icon="activity" :title="m.name" :meta="meta(m)">
-          <template #badge><StateBadge :state="m.state" /><span v-if="m.critical" class="badge warning">Critical</span></template>
+          <template #badge>
+            <StateBadge :state="m.state" />
+            <span v-if="m.paused" class="badge neutral">{{ pauseLabel(m) }}</span>
+            <span v-if="m.in_maintenance" class="badge neutral">Maintenance: {{ m.in_maintenance }}</span>
+            <span v-if="m.critical" class="badge warning">Critical</span>
+          </template>
           <template #actions>
             <button type="button" class="btn-sm" @click="editing = m"><Icon name="settings" :size="14" />Edit</button>
             <button v-if="m.checks.some((c) => c.kind === 'heartbeat')" type="button" class="btn-sm" @click="newBeat(m)"><Icon name="key" :size="14" />Heartbeat URL</button>
-            <button type="button" class="btn-sm" @click="pause(m)">{{ m.paused ? 'Resume' : 'Pause' }}</button>
+            <template v-if="!m.paused">
+              <button type="button" class="btn-sm" title="Pause for 1 hour" @click="pause(m, 60)">Pause 1h</button>
+              <button type="button" class="btn-sm" @click="pause(m)">Pause</button>
+            </template>
+            <button v-else type="button" class="btn-sm" @click="pause(m)">Resume</button>
             <button type="button" class="btn-sm btn-delete" @click="remove(m)"><Icon name="trash" :size="14" />Remove</button>
           </template>
         </SettingsEntry>

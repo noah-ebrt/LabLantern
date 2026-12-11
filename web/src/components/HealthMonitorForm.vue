@@ -22,6 +22,9 @@ const form = reactive({
   slug: props.monitor?.slug || '',
   critical: props.monitor?.critical ?? true,
   paused: props.monitor?.paused ?? false,
+  maintenance: (props.monitor?.maintenance || []).map((w) => ({
+    days: [...(w.days || [0, 1, 2, 3, 4, 5, 6])], start: w.start || '03:00', end: w.end || '03:30', label: w.label || '',
+  })),
   checks: (props.monitor?.checks || [newCheck('ping')]).map((c) => withKey({
     id: c.id, kind: c.kind, params: { ...KINDS[c.kind]?.defaults, ...c.params }, interval_s: c.interval_s ?? 30,
     retry_s: c.retry_s ?? 10, timeout_s: c.timeout_s ?? 5, fails_degraded: c.fails_degraded ?? 2, fails_down: c.fails_down ?? 4,
@@ -69,9 +72,17 @@ function onScheme(c) {
   if ([80, 443].includes(Number(c.params.port))) c.params.port = c.params.scheme === 'https' ? 443 : 80
 }
 
+const DAYS = [[0, 'Mon'], [1, 'Tue'], [2, 'Wed'], [3, 'Thu'], [4, 'Fri'], [5, 'Sat'], [6, 'Sun']]
+function addWindow() {
+  form.maintenance.push({ days: [0, 1, 2, 3, 4, 5, 6], start: '03:00', end: '03:30', label: 'Nightly backup' })
+}
+function toggleDay(w, d) {
+  w.days = w.days.includes(d) ? w.days.filter((x) => x !== d) : [...w.days, d].sort((a, b) => a - b)
+}
 function payload() {
   return {
     name: form.name.trim(), host: form.host.trim(), slug: form.slug.trim() || null, critical: form.critical, paused: form.paused,
+    maintenance: form.maintenance.filter((w) => w.days.length && w.start && w.end),
     checks: form.checks.map((c) => ({
       id: c.id ?? null, kind: c.kind, params: c.params, interval_s: Number(c.interval_s), retry_s: Number(c.retry_s),
       timeout_s: Number(c.timeout_s), fails_degraded: Number(c.fails_degraded), fails_down: Number(c.fails_down), paused: c.paused,
@@ -222,6 +233,25 @@ const beatUrl = (t) => `${window.location.origin}/api/health/beat/${t}`
         </p>
       </div>
 
+      <div class="maint-block">
+        <div class="maint-head">
+          <h3>Maintenance windows</h3>
+          <button type="button" class="btn-sm" @click="addWindow"><Icon name="plus" :size="12" />Add window</button>
+        </div>
+        <p class="hint">Checks and alerts pause automatically during recurring backup or reboot windows (uses the configured time zone).</p>
+        <div v-for="(w, wi) in form.maintenance" :key="wi" class="maint-row">
+          <div class="maint-days">
+            <button v-for="[d, lbl] in DAYS" :key="d" type="button" :class="['chip', { active: w.days.includes(d) }]" @click="toggleDay(w, d)">{{ lbl }}</button>
+          </div>
+          <div class="maint-times">
+            <label>Start<input v-model="w.start" type="time" required /></label>
+            <label>End<input v-model="w.end" type="time" required /></label>
+            <label>Label<input v-model="w.label" placeholder="e.g. Nightly backup" maxlength="80" /></label>
+            <button type="button" class="btn-sm btn-delete" @click="form.maintenance.splice(wi, 1)">Remove</button>
+          </div>
+        </div>
+      </div>
+
       <p v-if="error" class="message error" role="alert">{{ error }}</p>
       <div class="modal-actions">
         <button type="button" class="secondary" @click="emit('cancel')">Cancel</button>
@@ -272,4 +302,11 @@ h3 { margin: 0.5rem 0 0; font-size: 0.6875rem; font-weight: 600; letter-spacing:
 .modal-actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
 .cmd-block { border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--ground); overflow: hidden; }
 .cmd-text { margin: 0; padding: 0.75rem; overflow: auto; font: 0.75rem/1.55 var(--mono); color: var(--text-2); white-space: pre; }
+.maint-block { display: flex; flex-direction: column; gap: 0.5rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
+.maint-head { display: flex; justify-content: space-between; align-items: center; }
+.maint-row { display: flex; flex-direction: column; gap: 0.5rem; padding: 0.625rem; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--ground); }
+.maint-days { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.chip.active { background: var(--text); color: var(--bg); border-color: var(--text); }
+.maint-times { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: flex-end; }
+.maint-times label { flex: 1 1 110px; }
 </style>

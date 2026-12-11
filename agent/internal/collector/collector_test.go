@@ -248,6 +248,9 @@ func TestDockerContainersIncludingStoppedOnes(t *testing.T) {
 		if path == "/images/json" {
 			return []byte(`[{"Id":"sha256:1","RepoDigests":["caddy@sha256:aa"]}]`), 200, nil
 		}
+		if path == "/containers/0123456789abcdef0123/json" {
+			return []byte(`{"Config":{"User":"1000"},"HostConfig":{"Privileged":true,"ReadonlyRootfs":true,"NetworkMode":"bridge"}}`), 200, nil
+		}
 		asked = path
 		return []byte(dockerJSON), 200, nil
 	}
@@ -257,6 +260,9 @@ func TestDockerContainersIncludingStoppedOnes(t *testing.T) {
 	}
 	if len(r.Containers) != 2 || r.Containers[0].Name != "caddy" || r.Containers[0].ID != "0123456789ab" || r.Containers[1].State != "exited" {
 		t.Fatalf("Container: %+v", r.Containers)
+	}
+	if !r.Containers[0].Privileged || !r.Containers[0].ReadOnlyRootfs || r.Containers[0].User != "1000" {
+		t.Fatalf("Container posture not parsed: %+v", r.Containers[0])
 	}
 	if _, bad := r.CollectionErrors["containers"]; bad {
 		t.Fatal("kein Fehler erwartet")

@@ -8,8 +8,9 @@ const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 // Probleme je Reiter für die Zähler an den Reitern. Ein Endpunkt, der nicht antwortet, lässt nur seinen Punkt weg.
 export async function loadSettingsSummary() {
   const get = (url) => api.get(url).catch(() => null)
-  const [schedule, report, notify, watchdog, npm, fritz, cf, opnsense, unifi, traefik, level, ai, passkeys, release] = await Promise.all([
+  const [schedule, report, notify, notifyPolicy, watchdog, npm, fritz, cf, opnsense, unifi, traefik, level, ai, passkeys, release] = await Promise.all([
     get('/api/settings/schedule'), get('/api/settings/report-policy'), get('/api/integrations/notifications'),
+    get('/api/settings/notification-policy'),
     get('/api/settings/watchdog'), get('/api/settings/npm'), get('/api/settings/fritzbox'), get('/api/settings/cftunnel'),
     get('/api/settings/router/opnsense'), get('/api/settings/router/unifi'), get('/api/settings/traefik'),
     get('/api/early-warnings/ai-level'), get('/api/ai'), get('/api/passkeys'), get('/api/settings/releases'),
@@ -29,6 +30,13 @@ export async function loadSettingsSummary() {
     const often = report.frequency === 'weekly' ? `weekly, ${WEEKDAYS[report.weekday ?? 0]}` : report.frequency === 'on_change' ? 'on change' : 'daily'
     item('Report', report.paused_until ? `paused until ${fmtDayOnly(report.paused_until)}` : often, 'alerts', 'set-report',
       report.paused_until ? 'warning' : '')
+  }
+  if (notifyPolicy) {
+    const q = notifyPolicy.pending?.total || 0
+    const val = notifyPolicy.digest_enabled
+      ? `${notifyPolicy.digest_time}${q ? ` · ${q} queued` : ''}`
+      : 'direct'
+    item('Briefing', val, 'alerts', 'set-briefing')
   }
   if (notify) {
     const all = notify.channels?.length || 0

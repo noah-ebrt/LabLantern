@@ -93,6 +93,10 @@ useLive(['runs'], () => loadRuns(true))
                 <span class="c-kritisch">Critical: {{ r.summary_counts?.kritisch || 0 }}</span> ·
                 <span class="c-hoch">High: {{ r.summary_counts?.hoch || 0 }}</span> ·
                 <span class="c-mittel">Medium: {{ r.summary_counts?.mittel || 0 }}</span>
+                <template v-if="r.diff_summary && (r.diff_summary.new_count || r.diff_summary.resolved_count)">
+                  · <span v-if="r.diff_summary.new_count" class="c-hoch">+{{ r.diff_summary.new_count }}</span>
+                  <span v-if="r.diff_summary.resolved_count" class="text-success"> −{{ r.diff_summary.resolved_count }}</span>
+                </template>
               </span>
             </td>
           </tr>

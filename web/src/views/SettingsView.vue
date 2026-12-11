@@ -8,6 +8,8 @@ import { loadSettingsSummary } from '../settingsSummary.js'
 import ScheduleSettings from '../components/ScheduleSettings.vue'
 import VersionCheckSettings from '../components/VersionCheckSettings.vue'
 import NotificationSettings from '../components/NotificationSettings.vue'
+import BriefingSettings from '../components/BriefingSettings.vue'
+import NotificationLog from '../components/NotificationLog.vue'
 import ReportSettings from '../components/ReportSettings.vue'
 import WatchdogSettings from '../components/WatchdogSettings.vue'
 import DropAlarmSettings from '../components/DropAlarmSettings.vue'
@@ -15,6 +17,7 @@ import ExposureSettings from '../components/ExposureSettings.vue'
 import AiSettings from '../components/AiSettings.vue'
 import AiLevelSettings from '../components/AiLevelSettings.vue'
 import PasskeySettings from '../components/PasskeySettings.vue'
+import SecuritySettings from '../components/SecuritySettings.vue'
 import ReleaseSettings from '../components/ReleaseSettings.vue'
 import MetricsSettings from '../components/MetricsSettings.vue'
 import ConfigJsonSettings from '../components/ConfigJsonSettings.vue'
@@ -74,9 +77,11 @@ function go(it) {
         <VersionCheckSettings id="set-versions" />
       </template>
       <template #alerts>
-        <!-- Wer was wann erfährt: Kanäle, Bericht, Wächter von außen, zusätzliche Alarmregeln -->
+        <!-- Wer was wann erfährt: Kanäle, Morgen-Briefing, Bericht, Protokoll, Wächter, zusätzliche Alarmregeln -->
         <NotificationSettings id="set-channels" />
+        <BriefingSettings id="set-briefing-card" />
         <ReportSettings id="set-report-card" />
+        <NotificationLog id="set-notify-log" />
         <WatchdogSettings id="set-watchdog" />
         <DropAlarmSettings id="set-alert-rules" />
       </template>
@@ -89,6 +94,7 @@ function go(it) {
       </template>
       <template #system>
         <PasskeySettings id="set-passkeys" />
+        <SecuritySettings />
         <ReleaseSettings id="set-release" />
         <MetricsSettings id="set-metrics" />
         <ConfigJsonSettings id="set-config-card" />

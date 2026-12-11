@@ -263,7 +263,7 @@ def calculate_coverage_matrix(session: Session, now: datetime | None = None, sbo
             cve = ("fehler", stale_detail)
         elif "packages" in errors:
             cve = ("fehler", errors["packages"])
-        elif sys.host_type == "windows":
+        elif sys.host_type == "windows" and not (sys.sbom_updated_at is not None and sbom_exists(sys.id)):
             cve = ("na", "no vulnerability database covers Windows software; checked instead: pending security "
                          "updates and end of support")
         elif sys.sbom_updated_at is None and sbom_exists(sys.id):

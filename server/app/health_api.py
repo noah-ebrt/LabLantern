@@ -19,8 +19,8 @@ from .auth import RateLimiter, sha256_hex
 from .context import Context
 from .fritzbox import tr064_url
 from .guards import Guards, client_ip
-from .health import (KIND_LABELS, HealthEngine, beat, check_label, effective_state, params_of, secret_name,
-                     state_durations, unique_slug, uptime_of, worst_of)
+from .health import (KIND_LABELS, HealthEngine, beat, check_label, effective_state, in_maintenance, maintenance_windows,
+                     params_of, secret_name, state_durations, unique_slug, uptime_of, worst_of)
 from .healthfeed import MAX_WAIT, monitor_state
 from .healthprobes import FRITZ_KINDS, HOST_RE, KINDS, PASSIVE, ProbeSpec, clean_params, host_of, run_probe
 from .healthwebhooks import EVENTS, check_url, deliver, key_name, split_list, url_name
@@ -45,12 +45,28 @@ class CheckIn(BaseModel):
     auth: str | None = Field(default=None, max_length=1000)   # HTTP-Authorization; None = unverändert, "" = entfernen
 
 
+class MaintenanceWindowIn(BaseModel):
+    days: list[int] = Field(min_length=1, max_length=7)   # 0=Mon..6=Sun
+    start: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    end: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    label: str = Field(default="", max_length=80)
+
+    @field_validator("days")
+    @classmethod
+    def _days(cls, v: list[int]) -> list[int]:
+        clean = sorted({int(d) for d in v})
+        if any(d < 0 or d > 6 for d in clean):
+            raise ValueError("days must be between 0 (Monday) and 6 (Sunday)")
+        return clean
+
+
 class MonitorIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     slug: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
     host: str = Field(default="", max_length=2000)   # IP, Name oder eingefügte URL (zählt mit ihrem Host)
     critical: bool = True
     paused: bool = False
+    maintenance: list[MaintenanceWindowIn] = Field(default_factory=list, max_length=10)
     checks: list[CheckIn] = Field(default_factory=list, max_length=MAX_CHECKS)
 
     @field_validator("host")
@@ -61,6 +77,7 @@ class MonitorIn(BaseModel):
 
 class PauseIn(BaseModel):
     paused: bool
+    duration_minutes: int | None = Field(default=None, ge=1, le=43200)  # bis zu 30 Tagen, danach automatisch aktiv
 
 
 class TokenIn(BaseModel):
@@ -268,6 +285,8 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
             monitors, checks = load(s)
             src = sources(s)
             auth_ids = {c.id for cs in checks.values() for c in cs if c.kind == "http" and ctx.secrets.meta(secret_name(c.id), session=s)["set"]}
+            from .schedule import get_timezone
+            tz = get_timezone(ctx)
             out = []
             for m in monitors:
                 segs = state_durations(s, m.id, now - 86400, now, 48)
@@ -277,7 +296,9 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
                 cs = checks.get(m.id, [])
                 out.append({
                     "id": m.id, "name": m.name, "slug": m.slug, "host": m.host, "critical": m.critical,
-                    "paused": m.paused, "auto": m.system_id is not None, "system_id": m.system_id,
+                    "paused": m.paused, "paused_until": m.paused_until,
+                    "maintenance": maintenance_windows(m), "in_maintenance": in_maintenance(m, now, tz),
+                    "auto": m.system_id is not None, "system_id": m.system_id,
                     "source": source_of(m, src),
                     "state": monitor_state(m, engine_ok), "since": m.state_since, "warning": m.warning,
                     "latency_ms": _primary_latency(cs),
@@ -444,7 +465,9 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
                 raise HTTPException(409, "This API key is already used by another monitor")
             now = ctx.clock()
             m = HealthMonitor(name=body.name.strip(), slug=body.slug or unique_slug(s, body.name), host=body.host.strip(),
-                              critical=body.critical, paused=body.paused, created_at=now, state="unknown", state_since=now)
+                              critical=body.critical, paused=body.paused,
+                              maintenance_json=json.dumps([w.model_dump() for w in body.maintenance]),
+                              created_at=now, state="unknown", state_since=now)
             s.add(m)
             s.flush()
             poked = _store_checks(s, m, items, tokens)
@@ -471,6 +494,9 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
                 m.name = body.name.strip()
             old_host = m.host
             m.host, m.critical, m.paused = body.host.strip(), body.critical, body.paused
+            if not body.paused:
+                m.paused_until = None
+            m.maintenance_json = json.dumps([w.model_dump() for w in body.maintenance])
             poked = _store_checks(s, m, items, tokens, old_host)
             ctx.audit(s, found[0].username, "health.monitor.updated", m.name)
             s.commit()
@@ -481,20 +507,25 @@ def build_health_router(ctx: Context, guards: Guards, engine: HealthEngine) -> A
 
     @router.post("/monitors/{monitor_id}/pause")
     def pause(monitor_id: int, body: PauseIn, found=Depends(guards.require_admin)):
+        now = ctx.clock()
         with ctx.session_factory() as s:
             m = s.get(HealthMonitor, monitor_id)
             if m is None:
                 raise HTTPException(404, "Unknown monitor")
             m.paused = body.paused
+            m.paused_until = (now + body.duration_minutes * 60) if (body.paused and body.duration_minutes) else None
             if not body.paused:
-                m.state, m.state_since = "unknown", ctx.clock()
-            s.add(HealthEvent(monitor_id=m.id, ts=ctx.clock(), state="paused" if body.paused else "unknown",
-                              prev=m.state, detail="paused" if body.paused else "resumed"))
-            ctx.audit(s, found[0].username, "health.monitor.paused" if body.paused else "health.monitor.resumed", m.name)
+                m.state, m.state_since = "unknown", now
+            detail = (f"paused for {body.duration_minutes} min" if body.paused and body.duration_minutes
+                      else "paused" if body.paused else "resumed")
+            s.add(HealthEvent(monitor_id=m.id, ts=now, state="paused" if body.paused else "unknown",
+                              prev=m.state, detail=detail))
+            ctx.audit(s, found[0].username, "health.monitor.paused" if body.paused else "health.monitor.resumed",
+                      f"{m.name} ({detail})")
             s.commit()
         feed.refresh()   # Pausieren ist ein Zustandswechsel: Webhooks und Long-Poll erfahren es sofort
         engine.poke()
-        return {"ok": True}
+        return {"ok": True, "paused_until": m.paused_until}
 
     @router.delete("/monitors/{monitor_id}")
     def remove(monitor_id: int, found=Depends(guards.require_admin)):

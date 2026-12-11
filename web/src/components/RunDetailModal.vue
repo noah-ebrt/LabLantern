@@ -13,6 +13,9 @@ const emit = defineEmits(['close'])
 
 const run = ref(null)
 const error = ref('')
+const diffTab = ref('new')
+const hasDiff = (r) => r?.diff && (r.diff.new_count || r.diff.resolved_count || r.diff.reopened_count || r.diff.changed_count)
+const targetLabel = (t) => (t === 'host' ? 'Host' : (t || '').replace(/^image:/, ''))
 
 const fmtTime = (iso) => fmtDateTime(iso) || '–'
 const duration = (r) => {
@@ -68,6 +71,70 @@ useLive(['runs'], load, 500)
         </table>
       </div>
       <p v-if="!run.systems?.length" class="hint">No host results recorded for this run.</p>
+
+      <template v-if="hasDiff(run)">
+        <h3>Changes in this run</h3>
+        <div class="diff-summary" data-test="run-diff">
+          <button :class="['seg-btn', { active: diffTab === 'new' }]" @click="diffTab = 'new'">
+            +{{ fmtNum(run.diff.new_count || 0) }} new
+          </button>
+          <button :class="['seg-btn', { active: diffTab === 'resolved' }]" @click="diffTab = 'resolved'">
+            −{{ fmtNum(run.diff.resolved_count || 0) }} resolved
+          </button>
+          <button v-if="run.diff.reopened_count" :class="['seg-btn', { active: diffTab === 'reopened' }]" @click="diffTab = 'reopened'">
+            {{ fmtNum(run.diff.reopened_count) }} reopened
+          </button>
+          <span v-if="run.diff.changed_count" class="subtext">{{ fmtNum(run.diff.changed_count) }} severity/fix updated</span>
+        </div>
+
+        <div v-if="diffTab === 'new' && run.diff.new?.length" class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Severity</th><th>CVE</th><th>Component</th><th>Host</th><th>Target</th></tr></thead>
+            <tbody>
+              <tr v-for="(f, i) in run.diff.new" :key="`n-${i}`">
+                <td><span :class="`badge-sev ${f.severity}`">{{ label(f.severity) }}</span><span v-if="f.kev" class="badge-kev">KEV</span></td>
+                <td class="mono">{{ f.cve_id }}</td>
+                <td>{{ f.component }} <span class="subtext mono">{{ f.installed_version }}</span></td>
+                <td>{{ f.system_name }}</td>
+                <td class="subtext truncate">{{ targetLabel(f.target) }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-if="run.diff.new_count > run.diff.new.length" class="subtext">Showing first {{ run.diff.new.length }} of {{ fmtNum(run.diff.new_count) }} new findings.</p>
+        </div>
+        <p v-else-if="diffTab === 'new'" class="subtext">No new findings in this run.</p>
+
+        <div v-if="diffTab === 'resolved' && run.diff.resolved?.length" class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Severity</th><th>CVE</th><th>Component</th><th>Host</th><th>Target</th></tr></thead>
+            <tbody>
+              <tr v-for="(f, i) in run.diff.resolved" :key="`r-${i}`">
+                <td><span :class="`badge-sev ${f.severity}`">{{ label(f.severity) }}</span></td>
+                <td class="mono">{{ f.cve_id }}</td>
+                <td>{{ f.component }} <span class="subtext mono">{{ f.installed_version }}</span></td>
+                <td>{{ f.system_name }}</td>
+                <td class="subtext truncate">{{ targetLabel(f.target) }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-if="run.diff.resolved_count > run.diff.resolved.length" class="subtext">Showing first {{ run.diff.resolved.length }} of {{ fmtNum(run.diff.resolved_count) }} resolved findings.</p>
+        </div>
+        <p v-else-if="diffTab === 'resolved'" class="subtext">No findings resolved in this run.</p>
+
+        <div v-if="diffTab === 'reopened' && run.diff.reopened?.length" class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>CVE</th><th>Component</th><th>Host</th><th>Why reopened</th></tr></thead>
+            <tbody>
+              <tr v-for="(f, i) in run.diff.reopened" :key="`o-${i}`">
+                <td class="mono">{{ f.cve_id }}</td>
+                <td>{{ f.component }}</td>
+                <td>{{ f.system_name }}</td>
+                <td class="subtext">{{ f.end_reason }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
     </template>
     <template #actions>
       <slot name="actions" />
@@ -80,4 +147,5 @@ useLive(['runs'], load, 500)
 .facts-grid > div { padding: 0.75rem; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--ground); }
 .facts-grid dt { font-size: 0.6875rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .facts-grid dd { margin: 0.25rem 0 0; color: var(--text-2); word-break: break-word; }
+.diff-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.5rem 0 0.75rem; }
 </style>

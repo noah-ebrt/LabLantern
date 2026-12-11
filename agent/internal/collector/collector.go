@@ -45,16 +45,21 @@ type Env struct {
 }
 
 type ContainerInfo struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Image       string            `json:"image"`
-	ImageID     string            `json:"image_id"`
-	RepoDigests []string          `json:"repo_digests,omitempty"`
-	Ports       []int             `json:"ports,omitempty"` // veröffentlichte Host-Ports (für die Zuordnung von Proxy-Zielen)
-	Labels      map[string]string `json:"labels,omitempty"`
-	Created     string            `json:"created,omitempty"`
-	State       string            `json:"state,omitempty"`
-	Runtime     string            `json:"runtime,omitempty"` // docker | podman (ab 0.17)
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Image          string            `json:"image"`
+	ImageID        string            `json:"image_id"`
+	RepoDigests    []string          `json:"repo_digests,omitempty"`
+	Ports          []int             `json:"ports,omitempty"` // veröffentlichte Host-Ports (für die Zuordnung von Proxy-Zielen)
+	Labels         map[string]string `json:"labels,omitempty"`
+	Created        string            `json:"created,omitempty"`
+	State          string            `json:"state,omitempty"`
+	Runtime        string            `json:"runtime,omitempty"` // docker | podman (ab 0.17)
+	Privileged     bool              `json:"privileged,omitempty"`
+	NetworkMode    string            `json:"network_mode,omitempty"`
+	DockerSocket   bool              `json:"docker_socket,omitempty"`
+	ReadOnlyRootfs bool              `json:"readonly_rootfs,omitempty"`
+	User           string            `json:"user,omitempty"`
 }
 
 type PackageInfo struct {
@@ -110,6 +115,7 @@ type HostReport struct {
 	Protection           *Protection       `json:"protection,omitempty"`
 	Hardware             *Hardware         `json:"hardware,omitempty"` // ab 0.22, siehe hardware.go
 	Stats                *Stats            `json:"stats,omitempty"`    // ab 0.22
+	Posture              *HostPosture      `json:"posture,omitempty"`  // Linux-Härtung (Firewall, SSH, Auto-Updates)
 	CollectionErrors     map[string]string `json:"collection_errors"`
 }
 
@@ -181,6 +187,7 @@ func Collect(env Env, agentVersion string) *HostReport {
 	collectStorageWithVirt(env, r, isVirtual)
 	collectHardwareWith(env, r, isVirtual, mem)
 	collectStatsWith(env, r, mem)
+	collectPosture(env, r)
 	return r
 }
 
@@ -397,6 +404,49 @@ type dockerContainer struct {
 	Ports   []struct {
 		PublicPort int `json:"PublicPort"`
 	} `json:"Ports"`
+	HostConfig struct {
+		NetworkMode string `json:"NetworkMode"`
+	} `json:"HostConfig"`
+	Mounts []struct {
+		Source      string `json:"Source"`
+		Destination string `json:"Destination"`
+	} `json:"Mounts"`
+}
+
+type dockerInspect struct {
+	Config struct {
+		User string `json:"User"`
+	} `json:"Config"`
+	HostConfig struct {
+		Privileged     bool   `json:"Privileged"`
+		ReadonlyRootfs bool   `json:"ReadonlyRootfs"`
+		NetworkMode    string `json:"NetworkMode"`
+	} `json:"HostConfig"`
+}
+
+func inspectPosture(get func(string) ([]byte, int, error), fullID string) (privileged, ro bool, user, netMode string) {
+	if get == nil || fullID == "" {
+		return
+	}
+	body, status, err := get("/containers/" + fullID + "/json")
+	if err != nil || status != http.StatusOK {
+		return
+	}
+	var ins dockerInspect
+	if json.Unmarshal(body, &ins) != nil {
+		return
+	}
+	return ins.HostConfig.Privileged, ins.HostConfig.ReadonlyRootfs, clip(ins.Config.User, 80), clip(ins.HostConfig.NetworkMode, 40)
+}
+
+func mountsSocket(c dockerContainer) bool {
+	for _, m := range c.Mounts {
+		s := strings.ToLower(m.Source + " " + m.Destination)
+		if strings.Contains(s, "docker.sock") || strings.Contains(s, "podman.sock") {
+			return true
+		}
+	}
+	return false
 }
 
 type dockerImage struct {
@@ -472,7 +522,7 @@ func collectContainers(env Env, r *HostReport) {
 	seen := map[string]bool{}  // Container-IDs: der podman-docker-Shim zeigt dieselben Container zweimal
 	names := map[string]bool{} // Docker-Namen bleiben, Podman weicht bei Gleichheit auf "podman:<name>" aus
 	var errs []string
-	add := func(raw []dockerContainer, digests map[string][]string, rt string) {
+	add := func(raw []dockerContainer, digests map[string][]string, rt string, get func(string) ([]byte, int, error)) {
 		for _, c := range raw {
 			if seen[c.ID] {
 				continue
@@ -494,16 +544,28 @@ func collectContainers(env Env, r *HostReport) {
 			for _, p := range ports {
 				published[p] = true
 			}
+			netMode := clip(c.HostConfig.NetworkMode, 40)
+			var priv, ro bool
+			var user string
+			if c.State == "running" {
+				var insNet string
+				priv, ro, user, insNet = inspectPosture(get, c.ID)
+				if netMode == "" {
+					netMode = insNet
+				}
+			}
 			r.Containers = append(r.Containers, ContainerInfo{
 				ID: id, Name: name, Image: c.Image, ImageID: c.ImageID, RepoDigests: digests[c.ImageID],
 				Ports: ports, Labels: safeLabels(c.Labels), State: c.State, Runtime: rt,
 				Created: time.Unix(c.Created, 0).UTC().Format(time.RFC3339),
+				Privileged: priv, NetworkMode: netMode, DockerSocket: mountsSocket(c),
+				ReadOnlyRootfs: ro, User: user,
 			})
 		}
 	}
 
 	if raw, digests, err := queryContainers(env.DockerGet, "Docker"); err == nil {
-		add(raw, digests, "docker")
+		add(raw, digests, "docker", env.DockerGet)
 	} else if !errors.Is(err, ErrNoDocker) {
 		errs = append(errs, err.Error())
 	}
@@ -521,7 +583,7 @@ func collectContainers(env Env, r *HostReport) {
 				errs = append(errs, err.Error())
 				continue
 			}
-			add(raw, digests, "podman")
+			add(raw, digests, "podman", get)
 		}
 		if podman == 0 && podmanInstalled(env.Exists) {
 			errs = append(errs, podmanNoSocket)

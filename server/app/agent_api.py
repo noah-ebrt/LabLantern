@@ -21,7 +21,7 @@ from .coverage import SCANNER_SOURCES
 from .earlywarning import recheck_after_report
 from .guards import Guards, client_ip
 from .models import AgentCommand, EnrollmentToken, Finding, ImageSbom, ScanRun, System
-from .sbom import build_cyclonedx
+from .sbom import build_cyclonedx, windows_software_to_sbom
 from .storage import from_agent
 from .scanrun import (ACTIVE, IMAGE_ID, advance_collecting_runs, agent_should_report, image_sbom_path, remove_system_files,
                       sbom_path, system_images)
@@ -122,6 +122,11 @@ class ContainerInfo(BaseModel):
     created: str = Field(default="", max_length=40)
     state: str = Field(default="running", max_length=40)
     runtime: Literal["docker", "podman"] = "docker"   # ab Agent 0.17; ältere melden nur Docker
+    privileged: bool = False
+    network_mode: str = Field(default="", max_length=40)
+    docker_socket: bool = False
+    readonly_rootfs: bool = False
+    user: str = Field(default="", max_length=80)
 
 
 class PackageIn(BaseModel):
@@ -236,6 +241,14 @@ class StatsIn(BaseModel):
     last_login: LoginIn | None = None
 
 
+class HostPostureIn(BaseModel):
+    firewall: str = Field(default="unknown", pattern=r"^(on|off|unknown)?$")
+    firewall_tool: str = Field(default="", max_length=40)
+    ssh_permit_root: str = Field(default="", max_length=40)
+    ssh_password_auth: str = Field(default="", max_length=40)
+    auto_updates: str = Field(default="unknown", pattern=r"^(on|off|unknown)?$")
+
+
 class AgentReportIn(BaseModel):
     agent_version: str = Field(default="0.1.0", max_length=32)
     os_name: str = Field(default="", max_length=200)
@@ -255,6 +268,7 @@ class AgentReportIn(BaseModel):
     protection: ProtectionIn | None = None   # Virenschutz und Firewall, nur Windows (ab 0.21)
     hardware: HardwareIn | None = None   # ab 0.22
     stats: StatsIn | None = None   # ab 0.22
+    posture: HostPostureIn | None = None   # Linux-Härtung (Firewall, SSH, Auto-Updates)
     collection_errors: dict[str, str] = Field(default_factory=dict)
 
 
@@ -703,12 +717,15 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
             elif not body.packages and not windows:
                 errors["packages"] = "agent reported no packages"
         sbom = None
-        # Windows: keine Pakete, also keine SBOM und kein Scan; die Abdeckung zeigt Paket-CVEs als n/a
         if "packages" not in errors and not windows:
             sbom = build_cyclonedx("", body.os_id, body.os_version_id, body.os_name,
                                    [p.model_dump() for p in body.packages])
             if not any(c["type"] == "library" for c in sbom["components"]):
                 sbom, errors["packages"] = None, "no usable packages (unknown package manager)"
+        elif windows and body.software:
+            # Windows: bekannte installierte Programme als CPE-SBOM für Grype
+            sbom = windows_software_to_sbom("", body.os_name, body.os_version_id,
+                                            [a.model_dump() for a in body.software])
 
         now = datetime.now(timezone.utc)
         with ctx.session_factory() as s:
@@ -734,9 +751,12 @@ def build_agent_router(ctx: Context, guards: Guards) -> APIRouter:
                     "protection": body.protection.model_dump() if body.protection else None} if windows else {}),
                 "hardware": body.hardware.model_dump() if body.hardware else None,
                 "stats": body.stats.model_dump() if body.stats else None,
+                **({"posture": body.posture.model_dump()} if body.posture else {}),
             })
             if "containers" not in errors:
                 learn_baseline(system)
+            from .posture import sync_posture_findings
+            sync_posture_findings(s, system, now)
             path = sbom_path(ctx, system.id)
             if sbom is None:
                 path.unlink(missing_ok=True)  # nie Veraltetes als aktuell weiterscannen

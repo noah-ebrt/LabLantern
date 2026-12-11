@@ -36,9 +36,12 @@ def is_changed(info: dict[str, Any]) -> bool:
                                      "system_errors"))
 
 
-def report_decision(policy: dict, info: dict[str, Any], now_local: datetime) -> str:
-    """Ob der regelmäßige Bericht eines geplanten Laufs rausgeht. Alarme und Fehler immer."""
-    if run_level(info) in ALERT_LEVELS:
+def report_decision(policy: dict, info: dict[str, Any], now_local: datetime, *,
+                    alert_on_known_critical: bool = False) -> str:
+    """Ob der regelmäßige Bericht eines geplanten Laufs rausgeht. Dringende Alarme und Fehler immer."""
+    from .briefing import scan_run_is_urgent
+
+    if scan_run_is_urgent(info, alert_on_known_critical=alert_on_known_critical):
         return "send"
     paused = policy.get("paused_until")
     if paused and now_local.date() <= date.fromisoformat(paused):

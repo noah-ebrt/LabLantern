@@ -74,7 +74,7 @@ async function doLogout() {
         <span class="avatar">{{ (session.username || '?').slice(0, 1).toUpperCase() }}</span>
         <div class="user-meta">
           <span class="user-name">{{ session.username }}</span>
-          <span class="user-role">{{ session.role === 'admin' || !session.role ? 'Administrator' : session.role }}</span>
+          <span class="user-role">{{ session.role === 'admin' || !session.role ? 'Administrator' : session.role === 'viewer' ? 'Read-only viewer' : session.role }}</span>
         </div>
         <button class="icon-btn" title="Sign out" aria-label="Sign out" @click="doLogout"><Icon name="logout" :size="15" /></button>
       </div>

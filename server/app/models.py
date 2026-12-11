@@ -80,6 +80,9 @@ class SessionRow(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     csrf_token: Mapped[str] = mapped_column(String)
     expires_at: Mapped[float] = mapped_column(Float)
+    created_at: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    ip: Mapped[str] = mapped_column(String, default="", server_default="")
+    user_agent: Mapped[str] = mapped_column(String, default="", server_default="")
 
 
 class AuditLog(Base):
@@ -158,6 +161,7 @@ class ScanRun(Base):
     archive_status: Mapped[str] = mapped_column(String, default="", server_default="")  # ok, failed: …
     config_version: Mapped[str] = mapped_column(String, default="", server_default="")
     coverage_percent: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)  # für den Verlauf
+    diff_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")  # Änderungen in diesem Lauf (neu/behoben/wieder offen)
 
 
 class Finding(Base):
@@ -361,6 +365,8 @@ class HealthMonitor(Base):
                                                   unique=True, default=None)
     critical: Mapped[bool] = mapped_column(Boolean, default=True)  # Alarm bei Ausfall
     paused: Mapped[bool] = mapped_column(Boolean, default=False)
+    paused_until: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)  # automatisches Fortsetzen
+    maintenance_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")  # wiederkehrende Wartungsfenster
     state: Mapped[str] = mapped_column(String, default="unknown")  # up, degraded, down, unknown
     state_since: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     warning: Mapped[str] = mapped_column(String, default="")
@@ -464,3 +470,22 @@ class HealthWebhook(Base):
     events: Mapped[str] = mapped_column(String, default="", server_default="")
     monitors: Mapped[str] = mapped_column(String, default="", server_default="")
     heartbeat_min: Mapped[int] = mapped_column(Integer, default=0, server_default="0")   # 0: kein Heartbeat
+
+
+class NotificationEvent(Base):
+    """Protokoll und Warteschlange für Benachrichtigungen: gesendet, für das Morgen-Briefing gesammelt,
+    während der Ruhezeit zurückgehalten, unterdrückt oder fehlgeschlagen. Enthält nie Kanal-URLs."""
+
+    __tablename__ = "notification_events"
+    __table_args__ = (Index("ix_notification_events_status_ts", "status", "ts"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ts: Mapped[float] = mapped_column(Float, index=True)
+    kind: Mapped[str] = mapped_column(String)
+    status: Mapped[str] = mapped_column(String)              # sent, queued, quiet, batched, suppressed, failed
+    title: Mapped[str] = mapped_column(String, default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    reason: Mapped[str] = mapped_column(String, default="")
+    channels: Mapped[str] = mapped_column(String, default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    delivered_at: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)

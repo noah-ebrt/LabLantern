@@ -31,17 +31,21 @@ class ExposureSource:
 
 
 def sources() -> list[ExposureSource]:
+    from .caddy import CADDY_CONFIG, CADDY_STATE, refresh_caddy
     from .cftunnel import CF_STATE, refresh_cftunnel
     from .connectors import NPM_CONFIG, NPM_STATE, refresh_npm
     from .fritzbox import FRITZ_STATE, refresh_fritz
     from .routerforwards import ROUTERS, refresh_router
+    from .tailscale import TS_STATE, refresh_tailscale
     from .traefik import TRAEFIK_STATE, refresh_traefik
 
     return [ExposureSource("npm", "NPM", "NPM", NPM_STATE, refresh_npm, "Nginx Proxy Manager", NPM_CONFIG),
+            ExposureSource("caddy", "Caddy", "Caddy", CADDY_STATE, refresh_caddy, "Caddy (Admin API)", CADDY_CONFIG),
             ExposureSource("fritzbox", "FRITZ!Box", "router", FRITZ_STATE, refresh_fritz),
             *(ExposureSource(r.kind, r.label, "router", r.state_key, partial(refresh_router, kind=r.kind))
               for r in ROUTERS.values()),
             ExposureSource("cftunnel", "Cloudflare Tunnel", "Cloudflare", CF_STATE, refresh_cftunnel),
+            ExposureSource("tailscale", "Tailscale Funnel", "Tailscale", TS_STATE, refresh_tailscale, "Tailscale Funnel"),
             ExposureSource("traefik", "Traefik", "Traefik", TRAEFIK_STATE, refresh_traefik, "Traefik (Docker labels)")]
 
 

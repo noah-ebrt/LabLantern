@@ -16,9 +16,13 @@ import SettingsFold from './SettingsFold.vue'
 const npm = ref(null)
 const fritz = ref(null)
 const cf = ref(null)
+const caddy = ref(null)
+const tailscale = ref(null)
 const traefik = ref(null)
 const routers = ref(null)
 const cform = reactive({ account_id: '', token: '' })
+const caddyForm = reactive({ url: '', token: '', system_id: null })
+const tsForm = reactive({ tailnet: '-', token: '' })
 const fform = reactive({ url: '', user: '', password: '' })
 const systems = ref([])
 const form = reactive({ url: '', email: '', password: '', system_id: null })
@@ -27,16 +31,22 @@ const busy = ref(false)
 
 async function load() {
   try {
-    const [n, s, f, c, t] = await Promise.all([
+    const [n, s, f, c, t, cad, ts] = await Promise.all([
       api.get('/api/settings/npm'),
       api.get('/api/systems'),
       api.get('/api/settings/fritzbox'),
       api.get('/api/settings/cftunnel'),
       api.get('/api/settings/traefik').catch(() => null),
+      api.get('/api/settings/caddy').catch(() => null),
+      api.get('/api/settings/tailscale').catch(() => null),
     ])
     cf.value = c
+    caddy.value = cad
+    tailscale.value = ts
     traefik.value = t?.state || null
     if (c.config && !cform.account_id) cform.account_id = c.config.account_id
+    if (cad?.config && !caddyForm.url) Object.assign(caddyForm, { url: cad.config.url, system_id: cad.config.system_id })
+    if (ts?.config && tsForm.tailnet === '-') tsForm.tailnet = ts.config.tailnet || '-'
     npm.value = n
     fritz.value = f
     if (f.config && !fform.url) Object.assign(fform, { url: f.config.url, user: f.config.user })
@@ -151,6 +161,46 @@ function removeCf() {
   })
 }
 
+const caddyText = (r) => `${r.routes || 0} routes, ${Object.values(r.exposed || {}).flat().length} containers or hosts internet-exposed`
+const saveCaddy = () => runAction(async () => {
+  await api.put('/api/settings/caddy', { url: caddyForm.url, token: caddyForm.token || null, system_id: caddyForm.system_id })
+  caddyForm.token = ''
+  const r = await api.post('/api/settings/caddy/test')
+  message.value = r.ok ? { kind: 'ok', text: `Connected: ${caddyText(r)}.` }
+    : { kind: 'error', text: `Saved, but Caddy could not be read: ${r.error}` }
+})
+const testCaddy = () => runAction(async () => {
+  const r = await api.post('/api/settings/caddy/test')
+  message.value = r.ok ? { kind: 'ok', text: `Connected: ${caddyText(r)}.` } : { kind: 'error', text: `Caddy could not be read: ${r.error}` }
+})
+function removeCaddy() {
+  if (!confirm('Remove the Caddy connection?')) return
+  return runAction(async () => {
+    await api.del('/api/settings/caddy')
+    Object.assign(caddyForm, { url: '', token: '', system_id: null })
+  })
+}
+
+const tsText = (r) => `${r.devices || 0} devices, ${Object.values(r.exposed || {}).flat().length} hosts exposed via Funnel`
+const saveTailscale = () => runAction(async () => {
+  await api.put('/api/settings/tailscale', { tailnet: tsForm.tailnet || '-', token: tsForm.token || null })
+  tsForm.token = ''
+  const r = await api.post('/api/settings/tailscale/test')
+  message.value = r.ok ? { kind: 'ok', text: `Connected: ${tsText(r)}.` }
+    : { kind: 'error', text: `Saved, but Tailscale could not be read: ${r.error}` }
+})
+const testTailscale = () => runAction(async () => {
+  const r = await api.post('/api/settings/tailscale/test')
+  message.value = r.ok ? { kind: 'ok', text: `Connected: ${tsText(r)}.` } : { kind: 'error', text: `Tailscale could not be read: ${r.error}` }
+})
+function removeTailscale() {
+  if (!confirm('Remove the Tailscale connection?')) return
+  return runAction(async () => {
+    await api.del('/api/settings/tailscale')
+    Object.assign(tsForm, { tailnet: '-', token: '' })
+  })
+}
+
 const exposedCount = computed(() => Object.values(npm.value?.state?.exposed || {}).flat().length)
 
 // Zustand einer Quelle für Badge und Kartenstatus
@@ -167,6 +217,8 @@ const status = computed(() => {
     ['set-opnsense', rData.opnsense?.config, rData.opnsense?.state],
     ['set-unifi', rData.unifi?.config, rData.unifi?.state],
     ['set-cf', cf.value?.config, cf.value?.state],
+    ['set-caddy', caddy.value?.config, caddy.value?.state],
+    ['set-tailscale', tailscale.value?.config, tailscale.value?.state],
   ]
   const states = entries.map(([target, c, s]) => ({ target, ...sourceState(c, s) }))
   const failing = states.filter((s) => s.tone === 'danger')
@@ -307,6 +359,55 @@ useLive(['settings', 'findings'], load, 3000)
             <p class="subtext">Create a token with only “Account · Cloudflare Tunnel · Read”. Tunnels managed with a local config.yml can't be read; mark their services by hand.</p>
             <div class="actions">
               <button class="primary" :disabled="busy || !cform.account_id"><Icon name="check" :size="15" />{{ busy ? 'Saving & testing…' : 'Save and test' }}</button>
+            </div>
+          </form>
+        </SettingsFold>
+      </SettingsEntry>
+
+      <SettingsEntry id="set-caddy" icon="link" title="Caddy (Admin API)"
+                     :meta="caddy?.config ? [caddy.config.url, lastRead(caddy.state, () => caddyText(caddy.state))]
+                       : 'Reads reverse_proxy routes from Caddy’s Admin API (/config/apps/http/servers)'">
+        <template #badge><span :class="['badge', sourceState(caddy?.config, caddy?.state).tone]">{{ sourceState(caddy?.config, caddy?.state).text }}</span></template>
+        <template v-if="caddy?.config" #actions>
+          <button type="button" class="btn-sm" :disabled="busy" @click="testCaddy"><Icon name="refresh" :size="14" />Test</button>
+          <button type="button" class="btn-sm btn-delete" :disabled="busy" @click="removeCaddy"><Icon name="trash" :size="14" />Remove</button>
+        </template>
+        <SettingsFold id="set-caddy-form" :title="caddy?.config ? 'Edit connection' : 'Connect Caddy'">
+          <form class="settings-form" @submit.prevent="saveCaddy">
+            <div class="grid">
+              <label><span class="field-label">Admin API URL</span><input v-model="caddyForm.url" name="caddy_url" placeholder="http://caddy.lan:2019" autocomplete="off" required /></label>
+              <label><span class="field-label">Host running Caddy (optional)</span>
+                <select v-model="caddyForm.system_id" name="caddy_system">
+                  <option :value="null">– none –</option>
+                  <option v-for="s in systems" :key="s.id" :value="s.id">{{ s.name }}</option>
+                </select>
+              </label>
+              <SecretField v-model="caddyForm.token" name="caddy_token" label="Bearer token (optional)" :set="!!caddy?.token?.set" :updated-at="caddy?.token?.updated_at" />
+            </div>
+            <div class="actions">
+              <button class="primary" :disabled="busy || !caddyForm.url"><Icon name="check" :size="15" />{{ busy ? 'Saving & testing…' : 'Save and test' }}</button>
+            </div>
+          </form>
+        </SettingsFold>
+      </SettingsEntry>
+
+      <SettingsEntry id="set-tailscale" icon="link" title="Tailscale Funnel"
+                     :meta="tailscale?.config ? [`Tailnet ${tailscale.config.tailnet}`, lastRead(tailscale.state, () => tsText(tailscale.state))]
+                       : 'Reads Tailscale devices with public Funnel access via a read-only API token'">
+        <template #badge><span :class="['badge', sourceState(tailscale?.config, tailscale?.state).tone]">{{ sourceState(tailscale?.config, tailscale?.state).text }}</span></template>
+        <template v-if="tailscale?.config" #actions>
+          <button type="button" class="btn-sm" :disabled="busy" @click="testTailscale"><Icon name="refresh" :size="14" />Test</button>
+          <button type="button" class="btn-sm btn-delete" :disabled="busy" @click="removeTailscale"><Icon name="trash" :size="14" />Remove</button>
+        </template>
+        <SettingsFold id="set-tailscale-form" :title="tailscale?.config ? 'Edit connection' : 'Connect Tailscale'">
+          <form class="settings-form" @submit.prevent="saveTailscale">
+            <div class="grid">
+              <label><span class="field-label">Tailnet</span><input v-model="tsForm.tailnet" name="ts_tailnet" placeholder="- (default tailnet)" autocomplete="off" required /></label>
+              <SecretField v-model="tsForm.token" name="ts_token" label="API token" :set="!!tailscale?.token?.set" :updated-at="tailscale?.token?.updated_at" />
+            </div>
+            <p class="subtext">Use a read-only Tailscale API key or OAuth token with Devices: Read scope.</p>
+            <div class="actions">
+              <button class="primary" :disabled="busy || !tsForm.tailnet"><Icon name="check" :size="15" />{{ busy ? 'Saving & testing…' : 'Save and test' }}</button>
             </div>
           </form>
         </SettingsFold>

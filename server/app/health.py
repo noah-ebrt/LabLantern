@@ -16,7 +16,9 @@ import logging
 import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, select
 
@@ -67,6 +69,58 @@ def params_of(c: HealthCheck) -> dict:
         return json.loads(c.params or "{}")
     except ValueError:
         return {}
+
+
+def maintenance_windows(m: HealthMonitor) -> list[dict]:
+    try:
+        raw = json.loads(getattr(m, "maintenance_json", "[]") or "[]")
+        return raw if isinstance(raw, list) else []
+    except ValueError:
+        return []
+
+
+def _hhmm_minutes(val: str) -> int | None:
+    try:
+        h, mn = val.split(":", 1)
+        hi, mi = int(h), int(mn)
+        return hi * 60 + mi if 0 <= hi <= 23 and 0 <= mi <= 59 else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def in_maintenance(m: HealthMonitor, now: float, tz_name: str = "UTC") -> str | None:
+    """Gibt das Label des aktiven Wartungsfensters zurück, sonst None. Unterstützt auch Fenster über Mitternacht."""
+    wins = maintenance_windows(m)
+    if not wins:
+        return None
+    try:
+        tz = ZoneInfo(tz_name or "UTC")
+    except Exception:
+        tz = timezone.utc
+    dt = datetime.fromtimestamp(now, tz)
+    cur_day = dt.weekday()  # 0=Mon..6=Sun
+    cur_min = dt.hour * 60 + dt.minute
+    prev_day = (cur_day - 1) % 7
+    for w in wins:
+        days = set(w.get("days") or [])
+        s_min = _hhmm_minutes(w.get("start", ""))
+        e_min = _hhmm_minutes(w.get("end", ""))
+        if not days or s_min is None or e_min is None or s_min == e_min:
+            continue
+        if s_min < e_min:
+            active = cur_day in days and s_min <= cur_min < e_min
+        else:
+            # Fenster über Mitternacht (z. B. 23:30–00:30)
+            active = (cur_day in days and cur_min >= s_min) or (prev_day in days and cur_min < e_min)
+        if active:
+            return (w.get("label") or "").strip() or f"maintenance {w['start']}–{w['end']}"
+    return None
+
+
+def is_suppressed(m: HealthMonitor, now: float, tz_name: str = "UTC") -> bool:
+    if m.paused and (m.paused_until is None or now < m.paused_until):
+        return True
+    return in_maintenance(m, now, tz_name) is not None
 
 
 def check_label(c: HealthCheck) -> str:
@@ -338,6 +392,9 @@ class HealthEngine:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        # Anti-Flapping: letzter Ausfall-Alarm je Monitor und unterdrückte Wiederholungen
+        self._last_down_alert: dict[int, float] = {}
+        self._suppressed_down: set[int] = set()
         # Stand für API-Abnehmer und Webhooks, mit Änderungszähler (healthfeed.py)
         self.feed = HealthFeed(self, TICK)
 
@@ -372,6 +429,23 @@ class HealthEngine:
             else:
                 self.next_due.pop(check_id, None)
 
+    def _tz_name(self) -> str:
+        from .schedule import get_timezone
+        return get_timezone(self.ctx)
+
+    def _resume_expired_pauses(self, s, now: float) -> bool:
+        """Zeitlich begrenzte Pausen automatisch wieder aufheben, damit kein Monitor versehentlich stumm bleibt."""
+        changed = False
+        for m in s.scalars(select(HealthMonitor).where(
+            HealthMonitor.paused.is_(True), HealthMonitor.paused_until.is_not(None), HealthMonitor.paused_until <= now
+        )):
+            m.paused = False
+            m.paused_until = None
+            m.state, m.state_since = "unknown", now
+            s.add(HealthEvent(monitor_id=m.id, ts=now, state="unknown", prev="paused", detail="timed pause ended"))
+            changed = True
+        return changed
+
     # Eine Runde
     def tick(self) -> None:
         now = self.ctx.clock()
@@ -382,6 +456,9 @@ class HealthEngine:
                 sync_system_monitors(s, now)
                 s.commit()
                 self.last_sync = now
+            if self._resume_expired_pauses(s, now):
+                s.commit()
+                self.poke()
             self._schedule(s, now)
         transitions, measured = self._collect(now)
         self.last_tick = now
@@ -407,12 +484,15 @@ class HealthEngine:
                          fritz=fritz if c.kind in FRITZ_KINDS else None)
 
     def _schedule(self, s, now: float) -> None:
+        tz = self._tz_name()
         rows = s.execute(select(HealthCheck, HealthMonitor).join(HealthMonitor, HealthMonitor.id == HealthCheck.monitor_id)
                          .where(HealthCheck.paused.is_(False), HealthMonitor.paused.is_(False),
                                 HealthCheck.kind.in_(ACTIVE))).all()
         fritz = None
         fritz_loaded = False
         for c, m in rows:
+            if in_maintenance(m, now, tz) is not None:
+                continue
             with self._lock:
                 if c.id in self.inflight or self.next_due.get(c.id, 0) > now:
                     continue
@@ -459,10 +539,13 @@ class HealthEngine:
 
     def _passive(self, s, now: float) -> None:
         """Agent und Heartbeat: Meldungen statt Messung, im selben Takt bewertet."""
+        tz = self._tz_name()
         rows = s.execute(select(HealthCheck, HealthMonitor).join(HealthMonitor, HealthMonitor.id == HealthCheck.monitor_id)
                          .where(HealthCheck.paused.is_(False), HealthMonitor.paused.is_(False),
                                 HealthCheck.kind.in_(("agent", "heartbeat")))).all()
         for c, m in rows:
+            if in_maintenance(m, now, tz) is not None:
+                continue
             with self._lock:
                 due = self.next_due.get(c.id, 0)
             if due > now:
@@ -495,6 +578,7 @@ class HealthEngine:
             self._apply(s, c, r, now)
 
     def _aggregate(self, s, now: float) -> list[tuple[HealthMonitor, str, str]]:
+        tz = self._tz_name()
         monitors = s.scalars(select(HealthMonitor)).all()
         checks = s.scalars(select(HealthCheck)).all()
         by_monitor: dict[int, list[tuple[str, str]]] = {}
@@ -502,7 +586,7 @@ class HealthEngine:
             by_monitor.setdefault(c.monitor_id, []).append((c.kind, effective_state(c, now)[0]))
         transitions = []
         for m in monitors:
-            if m.paused:
+            if m.paused or in_maintenance(m, now, tz) is not None:
                 continue
             state, warning = aggregate(by_monitor.get(m.id, []))
             if warning != m.warning:
@@ -518,6 +602,10 @@ class HealthEngine:
     def _alert(self, transitions: list[tuple[HealthMonitor, str, str]]) -> None:
         if self.ctx.notifier is None:
             return
+        from .briefing import get_notify_policy, record_event
+
+        now = self.ctx.clock()
+        cooldown = int(get_notify_policy(self.ctx).get("outage_cooldown_minutes", 10)) * 60
         with self.ctx.session_factory() as s:
             monitors = s.scalars(select(HealthMonitor).where(HealthMonitor.paused.is_(False))).all()
             down_now = [m for m in monitors if m.state == "down"]
@@ -525,8 +613,29 @@ class HealthEngine:
             details = {m.id: [f"{check_label(c)}: {c.error}" for c in
                               s.scalars(select(HealthCheck).where(HealthCheck.monitor_id == m.id)).all() if c.error]
                        for m, _p, _st in transitions}
-        went_down = [(m, p) for m, p, st in transitions if st == "down" and p in ("up", "degraded") and m.critical]
-        recovered = [m for m, p, st in transitions if p == "down" and st in ("up", "degraded") and m.critical]
+        raw_down = [(m, p) for m, p, st in transitions if st == "down" and p in ("up", "degraded") and m.critical]
+        raw_rec = [m for m, p, st in transitions if p == "down" and st in ("up", "degraded") and m.critical]
+        if not raw_down and not raw_rec:
+            return
+        went_down, recovered = [], []
+        with self._lock:
+            for m, p in raw_down:
+                last = self._last_down_alert.get(m.id)
+                if cooldown > 0 and last is not None and now - last < cooldown:
+                    self._suppressed_down.add(m.id)
+                    record_event(self.ctx, "outage", "suppressed", f"LabLantern: {m.name} is DOWN",
+                                 reason=f"flapping cooldown ({cooldown // 60} min)")
+                else:
+                    self._last_down_alert[m.id] = now
+                    self._suppressed_down.discard(m.id)
+                    went_down.append((m, p))
+            for m in raw_rec:
+                if m.id in self._suppressed_down:
+                    self._suppressed_down.discard(m.id)
+                    record_event(self.ctx, "outage", "suppressed", f"LabLantern: {m.name} recovered",
+                                 reason=f"flapping cooldown ({cooldown // 60} min)")
+                else:
+                    recovered.append(m)
         if not went_down and not recovered:
             return
         lines, title = [], ""

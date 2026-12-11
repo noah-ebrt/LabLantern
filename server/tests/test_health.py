@@ -624,3 +624,46 @@ def test_webhook_rejects_bad_urls(hw):
     env, client, h, *_ = hw
     for url in ("ftp://example.org/x", "http:///nohost", "https://user:pw@example.org/x"):
         assert client.post("/api/health/webhooks", json={"name": "x", "url": url}, headers=h).status_code == 422
+
+
+def test_timed_pause_resumes_automatically_and_maintenance_window_suppresses_alerts(hw):
+    from datetime import datetime, timezone
+    env, client, h, engine, probes, sent = hw
+    mid = create(client, h, name="backup-host", host="192.0.2.40")["id"]
+    run(env, engine)
+    assert client.get("/api/health/overview").json()["monitors"][0]["state"] == "up"
+
+    # Timed pause for 30 minutes
+    r = client.post(f"/api/health/monitors/{mid}/pause", headers=h, json={"paused": True, "duration_minutes": 30})
+    assert r.status_code == 200 and r.json()["paused_until"] == env.clock() + 1800
+    m = client.get("/api/health/overview").json()["monitors"][0]
+    assert m["paused"] is True and m["paused_until"] is not None
+
+    # Fails while paused do not alert
+    probes.results["192.0.2.40"] = ProbeResult(False, error="timeout")
+    env.clock.advance(600)
+    run(env, engine, ticks=4)
+    assert sent == []
+
+    # After 30 min, timed pause automatically resumes and checks run again
+    env.clock.advance(1300)
+    run(env, engine, ticks=6)
+    m = client.get("/api/health/overview").json()["monitors"][0]
+    assert m["paused"] is False and m["paused_until"] is None and m["state"] == "down"
+
+    # Recurring maintenance window covering the current UTC time suppresses checks & state transitions
+    dt = datetime.fromtimestamp(env.clock(), timezone.utc)
+    start_h = (dt.hour) % 24
+    end_h = (dt.hour + 1) % 24
+    win = [{"days": [dt.weekday()], "start": f"{start_h:02d}:00", "end": f"{end_h:02d}:00", "label": "Backup"}]
+    probes.results["192.0.2.40"] = ProbeResult(True, latency_ms=2.0)
+    assert client.put(f"/api/health/monitors/{mid}", headers=h, json={
+        "name": "backup-host", "host": "192.0.2.40", "critical": True, "paused": False,
+        "maintenance": win, "checks": [{"kind": "ping"}],
+    }).status_code == 200
+    m = client.get("/api/health/overview").json()["monitors"][0]
+    assert m["in_maintenance"] == "Backup"
+    # Even if probe returns ok, state stays suppressed during maintenance window
+    before = m["state"]
+    run(env, engine, ticks=2)
+    assert client.get("/api/health/overview").json()["monitors"][0]["state"] == before

@@ -101,3 +101,78 @@ def packages_to_sbom(system_name: str, os_id: str, os_name: str, os_version: str
         count[1] += 1
         sbom["components"].append({"type": "library", "name": pkg["name"], "version": pkg["version"], "purl": purl})
     return sbom, ecosystems
+
+
+# Windows installed programs -> CPE 2.3 mapping so Grype can match well-known apps against NVD/KEV/EPSS.
+_WINDOWS_CPE_RULES: tuple[tuple[str, str, str], ...] = (
+    ("7-zip", "7-zip", "7-zip"),
+    ("google chrome", "google", "chrome"),
+    ("mozilla firefox", "mozilla", "firefox"),
+    ("mozilla thunderbird", "mozilla", "thunderbird"),
+    ("vlc media player", "videolan", "vlc_media_player"),
+    ("notepad++", "notepad-plus-plus", "notepad\\+\\+"),
+    ("putty", "putty", "putty"),
+    ("winscp", "winscp", "winscp"),
+    ("wireshark", "wireshark", "wireshark"),
+    ("filezilla", "filezilla-project", "filezilla_client"),
+    ("git", "git-scm", "git"),
+    ("python 3", "python", "python"),
+    ("node.js", "nodejs", "node.js"),
+    ("docker desktop", "docker", "docker_desktop"),
+    ("tailscale", "tailscale", "tailscale"),
+    ("visual studio code", "microsoft", "visual_studio_code"),
+    ("openssl", "openssl", "openssl"),
+    ("teamviewer", "teamviewer", "teamviewer"),
+    ("anydesk", "anydesk", "anydesk"),
+    ("adobe acrobat", "adobe", "acrobat_reader"),
+    ("zoom", "zoom", "zoom"),
+    ("keepass", "keepass", "keepass"),
+    ("bitwarden", "bitwarden", "bitwarden"),
+    ("openvpn", "openvpn", "openvpn"),
+    ("wireguard", "wireguard", "wireguard"),
+    ("winrar", "rarlab", "winrar"),
+    ("gimp", "gimp", "gimp"),
+    ("libreoffice", "libreoffice", "libreoffice"),
+    ("obs studio", "obsproject", "obs_studio"),
+    ("curl", "haxx", "curl"),
+)
+
+
+def windows_cpe_for(name: str, version: str) -> str | None:
+    """Maps a Windows DisplayName + DisplayVersion to a CPE 2.3 string for well-known software."""
+    import re
+    clean_name = (name or "").strip().lower()
+    clean_ver = re.sub(r"[^0-9A-Za-z._+-]", "", (version or "").strip())
+    if not clean_name or not clean_ver or not any(ch.isdigit() for ch in clean_ver):
+        return None
+    for prefix, vendor, product in _WINDOWS_CPE_RULES:
+        if clean_name == prefix or clean_name.startswith(prefix + " ") or clean_name.startswith(prefix + "-"):
+            return f"cpe:2.3:a:{vendor}:{product}:{clean_ver}:*:*:*:*:*:*:*"
+    return None
+
+
+def windows_software_to_sbom(system_name: str, os_name: str, os_version: str,
+                             software: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Builds a CycloneDX 1.5 SBOM with CPEs for recognized Windows applications; None if none matched."""
+    components: list[dict[str, Any]] = []
+    seen = set()
+    for app in software or []:
+        name = (app.get("name") or "").strip()
+        version = (app.get("version") or "").strip()
+        cpe = windows_cpe_for(name, version)
+        if not cpe or cpe in seen:
+            continue
+        seen.add(cpe)
+        components.append({"type": "application", "name": name, "version": version, "cpe": cpe})
+    if not components:
+        return None
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {"component": {"type": "operating-system", "name": system_name, "version": os_name or os_version}},
+        "components": [
+            {"type": "operating-system", "name": "windows", "version": os_version, "description": os_name},
+            *components,
+        ],
+    }

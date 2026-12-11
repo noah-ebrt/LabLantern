@@ -43,7 +43,7 @@ export function hostState(s) {
 }
 
 // Geräte ohne Agent (Connectors) und Kurztext unter dem Hostnamen
-export const APPLIANCE_KINDS = { truenas: 'TrueNAS', homeassistant: 'Home Assistant', proxmox: 'Proxmox VE', synology: 'Synology DSM', opnsense: 'OPNsense' }
+export const APPLIANCE_KINDS = { truenas: 'TrueNAS', homeassistant: 'Home Assistant', proxmox: 'Proxmox VE', synology: 'Synology DSM', opnsense: 'OPNsense', pihole: 'Pi-hole', adguard: 'AdGuard Home' }
 export const hostVersion = (s) => (s.connector ? `${APPLIANCE_KINDS[s.connector.kind]} ${s.connector.version || ''}`.trim()
   : `v${s.agent_version || '?'}`)
 
@@ -51,5 +51,5 @@ export const hostVersion = (s) => (s.connector ? `${APPLIANCE_KINDS[s.connector.
 export const RUN_ACTIVE = ['collecting', 'queued', 'running']
 const RUN_STATUS = { success: 'Successful', partial: 'Partial (errors)', failed: 'Failed', collecting: 'Collecting data', queued: 'Queued', running: 'Scanning' }
 export const runLabel = (st) => RUN_STATUS[st] || st
-export const RUN_TRIGGER = { scheduled: 'daily run', manual: 'started by hand', short: 'short run' }
+export const RUN_TRIGGER = { scheduled: 'daily run', manual: 'started by hand', short: 'short run', host: 'single-host rescan' }
 export const runBadge = (st) => (st === 'success' ? 'badge ok' : RUN_ACTIVE.includes(st) ? 'badge neutral' : 'badge danger')

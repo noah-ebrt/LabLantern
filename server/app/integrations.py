@@ -281,4 +281,29 @@ def build_integrations_router(ctx: Context, guards: Guards) -> APIRouter:
             s.commit()
         return {"ok": not failed, "error": error}
 
+    @router.get("/notifications/log", dependencies=[Depends(guards.require_session)])
+    def get_notification_log(limit: int = 40):
+        from .briefing import list_events, pending_counts
+        return {"events": list_events(ctx, limit=limit), "pending": pending_counts(ctx)}
+
+    @router.get("/notifications/briefing-preview", dependencies=[Depends(guards.require_session)])
+    def preview_briefing():
+        from .briefing import compose_briefing, pending_counts
+        composed = compose_briefing(ctx, include_live_if_empty=True)
+        return {"subject": composed["subject"], "body": composed["body"], "html": composed["html"],
+                "queued_count": composed["data"]["queued_count"], "has_changes": composed["has_changes"],
+                "pending": pending_counts(ctx)}
+
+    @router.post("/notifications/briefing-send")
+    def trigger_briefing(found=Depends(guards.require_admin)):
+        from .briefing import send_daily_briefing
+        res = send_daily_briefing(ctx, force=True)
+        with ctx.session_factory() as s:
+            ctx.audit(s, found[0].username, "integration.notifications.briefing",
+                      "sent" if res.get("sent") else f"failed: {res.get('reason')}")
+            s.commit()
+        return {"ok": bool(res.get("ok") and res.get("sent")),
+                "error": None if res.get("sent") else res.get("reason"),
+                "bundled": res.get("bundled", 0), "subject": res.get("subject", "")}
+
     return router

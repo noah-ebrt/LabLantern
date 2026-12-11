@@ -43,6 +43,7 @@ def build_config_router(ctx: Context, guards: Guards, routers: list[APIRouter]) 
     from .models import CoverageExclusion, Snooze, System
     from .notify import events_from_gets, load_channels, load_defaults
     from .reportpolicy import get_report_policy
+    from .briefing import get_notify_policy
     from .schedule import get_schedule, get_short_schedule, get_timezone
     from .watchdog import get_config as watchdog_config
 
@@ -252,6 +253,7 @@ def build_config_router(ctx: Context, guards: Guards, routers: list[APIRouter]) 
         "timezone": (lambda s: {"timezone": get_timezone(ctx)}, simple("/settings/timezone")),
         "report_policy": (lambda s: {k: get_report_policy(ctx)[k] for k in ("frequency", "weekday", "paused_until")},
                           simple("/settings/report-policy")),
+        "notification_policy": (lambda s: get_notify_policy(ctx), simple("/settings/notification-policy")),
         "finding_drop": (drop_config, simple("/settings/finding-drop")),
         "notification_defaults": (lambda s: {"defaults": load_defaults(ctx)}, simple("/integrations/notifications/defaults")),
         "notifications": (read_notifications, write_notifications),

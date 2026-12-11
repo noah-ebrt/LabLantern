@@ -37,12 +37,12 @@ log = logging.getLogger("lablantern.appliances")
 CONFIG_KEY = "appliances.config"   # {System-ID: {"kind", "url", "fingerprint"}}
 STATE_KEY = "appliances.state"     # {System-ID: letzter Abruf}
 KINDS = {"truenas": "TrueNAS", "homeassistant": "Home Assistant", "proxmox": "Proxmox VE", "synology": "Synology DSM",
-         "opnsense": "OPNsense"}
+         "opnsense": "OPNsense", "pihole": "Pi-hole", "adguard": "AdGuard Home"}
 HTTPS_ONLY = {"truenas": "TrueNAS only over HTTPS: it revokes an API key that was sent over HTTP",
               "proxmox": "Proxmox VE only over HTTPS, e.g. https://pve.lan:8006",
               "synology": "Synology DSM only over HTTPS, e.g. https://nas.lan:5001: the password must not travel in plain text",
               "opnsense": "OPNsense only over HTTPS, e.g. https://opnsense.lan"}
-WITH_ACCOUNT = {"synology": "Account", "opnsense": "API key"}   # zweites Feld neben dem Geheimnis
+WITH_ACCOUNT = {"synology": "Account", "opnsense": "API key", "adguard": "Username"}   # zweites Feld neben dem Geheimnis
 _URL = re.compile(r"^https?://[A-Za-z0-9.-]+(:\d{1,5})?/?$")
 TIMEOUT = 15
 MAX_MESSAGE = 20_000_000
@@ -803,6 +803,14 @@ def refresh_one(ctx: Context, sid: str, cfg: dict) -> dict:
         elif cfg["kind"] == "homeassistant":
             data = fetch_homeassistant(cfg["url"], cfg.get("fingerprint", ""), key)
             desired = homeassistant_findings(data, datetime.now(timezone.utc))
+        elif cfg["kind"] == "adguard":
+            from .adguard import adguard_findings, fetch_adguard
+            data = fetch_adguard(cfg["url"], cfg.get("fingerprint", ""), cfg.get("account", ""), key)
+            desired = adguard_findings(data)
+        elif cfg["kind"] == "pihole":
+            from .pihole import fetch_pihole, pihole_findings
+            data = fetch_pihole(cfg["url"], cfg.get("fingerprint", ""), key)
+            desired = pihole_findings(data)
         else:
             raise ApplianceError(f"unknown device kind {cfg['kind']}")
         now = datetime.now(timezone.utc)
@@ -888,7 +896,7 @@ def connector_checks(sys: System, now: datetime, open_updates: int) -> dict[str,
 # --- API -------------------------------------------------------------------------------------------------------
 
 class ApplianceIn(BaseModel):
-    kind: Literal["truenas", "homeassistant", "proxmox", "synology", "opnsense"]
+    kind: Literal["truenas", "homeassistant", "proxmox", "synology", "opnsense", "pihole", "adguard"]
     name: str = Field(min_length=1, max_length=63, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
     url: str = Field(max_length=300)
     account: str = Field(default="", max_length=200)   # Synology: Konto, OPNsense: API-Schlüssel

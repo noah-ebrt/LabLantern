@@ -5,26 +5,31 @@
 _LABEL_FALLBACK_CVSS = {"critical": 9.0, "high": 7.0}
 
 
+EPSS_CRITICAL = 0.7   # >= 70 % Ausnutzungswahrscheinlichkeit auf internet-erreichbarem Dienst -> kritisch
+EPSS_HIGH = 0.5       # >= 50 % Ausnutzungswahrscheinlichkeit mit Fix -> hoch
+
+
 def classify_severity(
     cvss_score: float,
     kev: bool,
     has_fix: bool,
     internet_exposed: bool = False,
     severity_label: str = "",
+    epss_score: float = 0.0,
 ) -> str:
-    """kritisch: KEV, oder CVSS >= 9,0 auf internet-erreichbarem Dienst.
-    hoch: CVSS >= 7,0 internet-erreichbar mit Fix, oder CVSS >= 9,0 intern mit Fix.
+    """kritisch: KEV, oder internet-erreichbar mit CVSS >= 9,0 oder EPSS >= 70 %.
+    hoch: internet-erreichbar mit Fix und (CVSS >= 7,0 oder EPSS >= 50 %), oder intern mit Fix und (CVSS >= 9,0 oder EPSS >= 50 %).
     mittel: übrige Funde mit Fix.   info: Funde ohne Fix."""
     score = cvss_score if cvss_score > 0 else _LABEL_FALLBACK_CVSS.get(severity_label.lower(), 0.0)
     if kev:
         return "kritisch"
-    if internet_exposed and score >= 9.0:
+    if internet_exposed and (score >= 9.0 or epss_score >= EPSS_CRITICAL):
         return "kritisch"
     if not has_fix:
         return "info"
-    if internet_exposed and score >= 7.0:
+    if internet_exposed and (score >= 7.0 or epss_score >= EPSS_HIGH):
         return "hoch"
-    if score >= 9.0:
+    if score >= 9.0 or epss_score >= EPSS_HIGH:
         return "hoch"
     return "mittel"
 

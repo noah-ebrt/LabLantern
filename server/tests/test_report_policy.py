@@ -186,8 +186,10 @@ def test_manual_run_ignores_policy(env):
 
 
 def test_weekly_records_last_sent_and_names_the_period(env):
+    from app.briefing import set_notify_policy
     ctx = env.app.state.ctx
     ctx.notifier = Notes()
+    set_notify_policy(ctx, {"digest_enabled": False})
     now = datetime.fromtimestamp(ctx.clock(), timezone.utc)
     set_report_policy(ctx, {"frequency": "weekly", "weekday": now.weekday()})
     sid = make_system(ctx)
@@ -199,8 +201,10 @@ def test_weekly_records_last_sent_and_names_the_period(env):
 
 
 def test_changed_findings_are_counted(env):
+    from app.briefing import set_notify_policy
     ctx = env.app.state.ctx
     ctx.notifier = Notes()
+    set_notify_policy(ctx, {"digest_enabled": False})
     set_report_policy(ctx, {"frequency": "on_change"})
     sid = make_system(ctx)
     scheduled_run(ctx, [(sid, [raw(cvss=5.0, label="Medium", fixed="", has_fix=False)], None)])

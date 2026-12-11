@@ -241,3 +241,71 @@ def test_fixable_counts_host_fixes_and_images_with_a_newer_build(admin):
     assert sum(ov["fixable"].values()) == 2 and sum(ov["findings"].values()) == 5
     ids = {f["cve_id"] for f in client.get("/api/findings?fixable=true").json()}
     assert ids == {"CVE-2024-1234", "CVE-2026-2"}
+
+
+def test_run_diff_records_new_and_resolved_findings(admin):
+    from app.scanrun import enqueue_scan_run
+    env, client, h = admin
+    ctx, sid = finished_run(env, [raw(cve="CVE-2024-1111"), raw(cve="CVE-2024-2222")])
+    runs = client.get("/api/runs").json()
+    d1 = client.get(f"/api/runs/{runs[0]['id']}").json()
+    assert d1["diff"]["new_count"] == 2 and d1["diff"]["resolved_count"] == 0
+    assert {f["cve_id"] for f in d1["diff"]["new"]} == {"CVE-2024-1111", "CVE-2024-2222"}
+
+    # Second run resolves CVE-2024-1111 and adds CVE-2024-3333
+    enqueue_scan_run(ctx, "manual")
+    job = claim_job(ctx)
+    process_scan_result(ctx, job["id"], result([(sid, [raw(cve="CVE-2024-2222"), raw(cve="CVE-2024-3333")], None)]))
+    runs = client.get("/api/runs").json()
+    assert runs[0]["diff_summary"]["new_count"] == 1 and runs[0]["diff_summary"]["resolved_count"] == 1
+    d2 = client.get(f"/api/runs/{runs[0]['id']}").json()
+    assert [f["cve_id"] for f in d2["diff"]["new"]] == ["CVE-2024-3333"]
+    assert [f["cve_id"] for f in d2["diff"]["resolved"]] == ["CVE-2024-1111"]
+
+
+def test_bulk_snooze_and_findings_export_and_sbom_download(admin):
+    from datetime import date, timedelta
+    env, client, h = admin
+    ctx, sid = finished_run(env, [
+        raw(cve="CVE-2024-5001", component="pkg-a"),
+        {**raw(cve="CVE-2024-5002", component="pkg-b"), "title": "=CMD|' /C calc'!A0"},
+    ])
+    # Export CSV (formula neutralized), JSON, and SARIF
+    csv_r = client.get("/api/findings/export", params={"format": "csv"})
+    assert csv_r.status_code == 200 and "CVE-2024-5001" in csv_r.text
+    assert "'=CMD|" in csv_r.text
+    json_r = client.get("/api/findings/export", params={"format": "json"})
+    assert json_r.status_code == 200 and len(json_r.json()) == 2
+    sarif_r = client.get("/api/findings/export", params={"format": "sarif"})
+    assert sarif_r.status_code == 200
+    sarif = sarif_r.json()
+    assert sarif["version"] == "2.1.0" and len(sarif["runs"][0]["results"]) == 2
+
+    # SBOM download
+    sbom_r = client.get(f"/api/systems/{sid}/sbom")
+    assert sbom_r.status_code == 200 and "cyclonedx" in sbom_r.headers["content-type"]
+    assert client.get(f"/api/systems/{sid}/images/invalid/sbom").status_code == 422
+
+    # Bulk snooze by system + target
+    until = (date.today() + timedelta(days=14)).isoformat()
+    r = client.post("/api/findings/snooze-bulk", headers=h, json={
+        "system_id": sid, "target": "host", "scope": "occurrence", "until": until, "reason": "Scheduled patch window",
+    })
+    assert r.status_code == 200 and r.json()["created"] == 2 and r.json()["affected"] == 2
+    assert client.get("/api/findings").json() == []
+
+
+def test_single_host_rescan_targets_only_one_system(admin):
+    env, client, h = admin
+    ctx = env.app.state.ctx
+    ctx.notifier = Notes()
+    sid_a = make_system(ctx, "host-a")
+    sid_b = make_system(ctx, "host-b")
+    r = client.post(f"/api/systems/{sid_a}/scan", headers=h, json={"fresh": False})
+    assert r.status_code == 200 and r.json()["trigger"] == "host" and r.json()["status"] == "queued"
+    job = claim_job(ctx)
+    assert [x["id"] for x in job["systems"]] == [sid_a]
+    process_scan_result(ctx, job["id"], result([(sid_a, [raw(cve="CVE-2024-9001")], None)]))
+    assert [f["cve_id"] for f in client.get("/api/findings").json()] == ["CVE-2024-9001"]
+    assert sid_b != sid_a
+    assert client.post("/api/systems/99999/scan", headers=h).status_code == 404

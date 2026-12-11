@@ -8,15 +8,32 @@ import { api } from '../api.js'
 import Icon from './Icon.vue'
 
 const props = defineProps({ params: { type: Object, required: true }, hostId: { type: [String, Number], default: '' } })
-const emit = defineEmits(['open-host', 'show-findings'])
+const emit = defineEmits(['open-host', 'show-findings', 'snooze-group'])
 
 const hosts = ref([])
 const detail = ref(null)
 const loading = ref(false)
 const error = ref('')
 const openGroup = ref(null)
+const rescanning = ref(false)
+const rescanMsg = ref('')
 const { copied, copy: copyClip } = useClipboard(1600)
 let loadSeq = 0
+
+async function rescanHost() {
+  if (!props.hostId) return
+  rescanning.value = true
+  rescanMsg.value = ''
+  error.value = ''
+  try {
+    const run = await api.post(`/api/systems/${props.hostId}/scan`, { fresh: true })
+    rescanMsg.value = `Rescan #${run.id} started (${run.status}).`
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    rescanning.value = false
+  }
+}
 
 const STATES = {
   update: ['Update fixes these', 'ok'],
@@ -100,7 +117,13 @@ defineExpose({ load })
   <template v-else>
     <div v-if="loading && !detail" class="empty">Loading groups…</div>
     <template v-else-if="detail">
-      <p class="subtitle host-head">{{ detail.system_name }} · {{ detail.groups.length }} groups, most urgent first</p>
+      <div class="host-head-row">
+        <p class="subtitle host-head">{{ detail.system_name }} · {{ detail.groups.length }} groups, most urgent first</p>
+        <button class="btn-sm primary" :disabled="rescanning" data-test="rescan-host" @click="rescanHost">
+          {{ rescanning ? 'Starting…' : 'Rescan host' }}
+        </button>
+      </div>
+      <p v-if="rescanMsg" class="message success" role="status">{{ rescanMsg }}</p>
       <div v-if="!detail.groups.length" class="empty">No findings match these filters.</div>
       <article v-for="g in detail.groups" :key="g.key" class="group" :class="{ stale: loading }" :data-test="`group-${g.key}`">
         <header class="group-head">
@@ -128,6 +151,10 @@ defineExpose({ load })
             {{ openGroup === g.key ? 'Hide' : 'Show' }} {{ fmt(g.packages_total) }} {{ g.packages_total === 1 ? 'package' : 'packages' }}
           </button>
           <button v-if="g.target" class="btn-sm" @click="emit('show-findings', { systemId: detail.system_id, target: g.target })">All {{ fmt(g.counts.total) }} findings in the list</button>
+          <button v-if="g.target && props.params.status !== 'accepted'" class="btn-sm" data-test="snooze-group"
+                  @click="emit('snooze-group', { systemId: detail.system_id, systemName: detail.system_name, target: g.target, title: g.title, count: g.counts.total, kind: g.kind })">
+            Snooze group
+          </button>
         </footer>
         <table v-if="openGroup === g.key" class="data-table pkgs">
           <thead><tr><th>Package</th><th>Installed</th><th>Fix</th><th class="num">Findings</th><th>Worst</th></tr></thead>

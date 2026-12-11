@@ -1062,7 +1062,17 @@ def _alarming(w: EarlyWarning) -> bool:
     return w.status == "unklar" and w.severity == "hoch" and bool(json.loads(w.affected or "[]"))
 
 
-def alert_text(rows: list[EarlyWarning]) -> tuple[str, str, str]:
+def _warning_item(w: EarlyWarning) -> dict:
+    result = json.loads(w.ai_json or "{}").get("result") or {}
+    return {
+        "title": w.title[:200], "link": w.link, "status": w.status, "exploited": w.exploited == "ja",
+        "severity": w.severity, "detail": w.detail[:1200],
+        "actions": json.loads(w.actions or "[]")[:6],
+        "mitigations": (result.get("mitigations") or [])[:3],
+    }
+
+
+def alert_text(rows: list[EarlyWarning], *, base_url: str = "") -> tuple[str, str, str]:
     """Betreff, Klartext für Kurznachrichten-Kanäle und HTML für Mail."""
     systems = sorted({a["system"] for w in rows for a in json.loads(w.affected or "[]")})
     first = rows[0]
@@ -1074,59 +1084,62 @@ def alert_text(rows: list[EarlyWarning]) -> tuple[str, str, str]:
         tags = ("[AFFECTED]" if w.status == "betroffen" else "[CHECK]") + \
             (" [EXPLOITED]" if w.exploited == "ja" else "") + f" [{SEVERITY_LABEL.get(w.severity, 'INFO')}]"
         lines += [f"{tags} {w.title[:200]}", f"  {w.detail[:400]}"]
-        result = (json.loads(w.ai_json or "{}").get("result") or {})
-        steps, mitigations = json.loads(w.actions or "[]")[:6], (result.get("mitigations") or [])[:3]
-        for step in steps:
+        item = _warning_item(w)
+        for step in item["actions"]:
             lines.append(f"  → {step['system']}: {step['text']}" + (f"\n      {step['command']}" if step["command"] else ""))
-        for m in mitigations:
+        for m in item["mitigations"]:
             lines.append(f"  mitigation (from the advisory): {m}")
         lines += [f"  {w.link}", ""]
-        items.append({"title": w.title[:200], "link": w.link, "status": w.status, "exploited": w.exploited == "ja",
-                      "severity": w.severity, "detail": w.detail[:1200], "actions": steps, "mitigations": mitigations})
+        items.append(item)
     if len(rows) > 10:
         lines.append(f"… and {len(rows) - 10} more (Early warnings in the web UI)")
-    return subject, "\n".join(lines), early_warning_html(subject, items, systems, max(0, len(rows) - 10))
+    return subject, "\n".join(lines), early_warning_html(subject, items, systems, max(0, len(rows) - 10), base_url=base_url)
 
 
 SEVERITY_RANK = {"mittel": 1, "hoch": 2}
 
 
-def _hit_facts(w: EarlyWarning) -> dict[tuple, tuple[int, tuple | None]]:
-    """Je Treffer (Host, Produkt, Version): Stufe der Meldung und höchste gefixte Version, die sie für das Produkt nennt."""
+def _hit_facts(w: EarlyWarning) -> dict[tuple, tuple[int, tuple | None, bool]]:
+    """Je Treffer (Host, Produkt, Version): Stufe, höchste gefixte Version und ob aktive Ausnutzung gemeldet ist."""
     result = json.loads(w.ai_json or "{}").get("result") or {}
     keywords = {(m.get("system_id"), m["product"], m["version"]): m.get("keyword") or m["product"]
                 for m in json.loads(w.matched or "[]")}
     out = {}
+    exp = w.exploited == "ja"
     for a in json.loads(w.affected or "[]"):
         keyword = keywords.get((a.get("system_id"), a["product"], a["version"]), a["product"])
         fixes = [vkey(v) for x in result.get("products") or [] if _matches(x["product"], keyword)
                  for v in x.get("fixed_versions") or []]
         out[(a.get("system_id") or a["system"], a["product"].lower(), a["version"])] = (
-            SEVERITY_RANK.get(w.severity or "", 0), max((f for f in fixes if f), default=None))
+            SEVERITY_RANK.get(w.severity or "", 0), max((f for f in fixes if f), default=None), exp)
     return out
 
 
 def _news(facts: dict, known: dict) -> bool:
-    """Neu ist ein Treffer, der noch nicht gemeldet wurde, eine höhere Stufe oder eine (höhere) gefixte Version."""
-    for key, (rank, fix) in facts.items():
+    """Neu ist ein Treffer, der noch nicht gemeldet wurde, eine höhere Stufe, ein (höherer) Fix oder neu ausgenutzt."""
+    for key, (rank, fix, exp) in facts.items():
         seen = known.get(key)
-        if seen is None or rank > seen[0] or (fix is not None and (seen[1] is None or fix > seen[1])):
+        if seen is None or rank > seen[0] or (fix is not None and (seen[1] is None or fix > seen[1])) or (exp and not seen[2]):
             return True
     return False
 
 
 def _learn(known: dict, facts: dict, wid: int) -> None:
-    for key, (rank, fix) in facts.items():
+    for key, (rank, fix, exp) in facts.items():
         seen = known.get(key)
-        known[key] = (rank, fix, wid) if seen is None else (
-            max(rank, seen[0]), max((f for f in (fix, seen[1]) if f is not None), default=None), seen[2])
+        known[key] = (rank, fix, exp, wid) if seen is None else (
+            max(rank, seen[0]), max((f for f in (fix, seen[1]) if f is not None), default=None), exp or seen[2], seen[3])
 
 
-def notify_new(ctx: Context, s) -> int:
-    """Neue Treffer sofort melden, jedes Problem höchstens einmal. Dasselbe Problem kommt oft aus mehreren Quellen
-    (Herstellerbulletin, mehrere Nachrichtenseiten), meist ohne CVE: Problem ist deshalb Host, Produkt und Version.
-    Eine weitere Meldung dazu geht nur raus, wenn sie mehr Hosts, eine höhere Stufe oder einen (höheren) Fix nennt.
-    Schlägt die Zustellung fehl, folgt der nächste Durchgang."""
+def notify_new(ctx: Context, s, *, from_daily_run: bool = False) -> int:
+    """Neue Treffer melden, jedes Problem höchstens einmal. Dringende Treffer (je nach Regel, ausgenutzte Lücken
+    immer) unterbrechen sofort; weniger dringende sowie nicht-ausgenutzte Treffer aus dem Nebenlauf des täglichen
+    Scans wandern ins Morgen-Briefing statt doppelter Mails."""
+    from .briefing import (early_warning_is_immediate, get_notify_policy, hold_for_quiet, in_quiet_hours,
+                           queue_for_briefing, record_event)
+    from .schedule import get_timezone
+    from zoneinfo import ZoneInfo
+
     known: dict[tuple, tuple] = {}
     for w in s.scalars(select(EarlyWarning).where(EarlyWarning.notified_at.is_not(None)).order_by(EarlyWarning.id)):
         _learn(known, _hit_facts(w), w.id)
@@ -1143,17 +1156,61 @@ def notify_new(ctx: Context, s) -> int:
             rows.append(w)
             _learn(known, facts, w.id)
         else:
-            w.duplicate_of = next(known[k][2] for k in facts)
+            w.duplicate_of = next(known[k][3] for k in facts)
     if not rows or ctx.notifier is None:
         return 0
     rows.sort(key=lambda w: (w.status != "betroffen", w.severity != "hoch"))
-    ok, _ = ctx.notifier(*alert_text(rows), kind="early_warning")
+    npol = get_notify_policy(ctx)
+    now = datetime.now(timezone.utc)
+    now_local = datetime.fromtimestamp(ctx.clock(), ZoneInfo(get_timezone(ctx)))
+
+    immediate, deferred = [], []
+    for w in rows:
+        is_urgent = early_warning_is_immediate(w, npol["early_warning_immediate"])
+        # Beim Nebenlauf des täglichen Scans (03:00): nicht ausgenutzte Meldungen nicht 45 Min. vor dem Laufbericht
+        # separat mailen; sie stehen ohnehin im Tagesbericht bzw. Morgen-Briefing.
+        if from_daily_run and w.exploited != "ja":
+            deferred.append(w)
+        elif is_urgent:
+            immediate.append(w)
+        else:
+            deferred.append(w)
+
+    if deferred:
+        items = [_warning_item(w) for w in deferred[:15]]
+        title = (deferred[0].title[:160] if len(deferred) == 1
+                 else f"{len(deferred)} early warnings")
+        if npol["digest_enabled"]:
+            queue_for_briefing(ctx, "early_warning", title, deferred[0].detail[:240],
+                               {"items": items}, reason=f"queued for briefing ({npol['digest_time']})")
+        elif from_daily_run:
+            record_event(ctx, "early_warning", "suppressed", title,
+                         reason="included in daily scan report")
+        else:
+            record_event(ctx, "early_warning", "suppressed", title,
+                         reason=f"below immediate threshold ({npol['early_warning_immediate']})")
+        for w in deferred:
+            w.notified_at = now
+
+    if not immediate:
+        return 0
+
+    if in_quiet_hours(npol, now_local) and not any(w.exploited == "ja" for w in immediate):
+        items = [_warning_item(w) for w in immediate[:15]]
+        title = (immediate[0].title[:160] if len(immediate) == 1
+                 else f"{len(immediate)} early warnings")
+        hold_for_quiet(ctx, "early_warning", title, immediate[0].detail[:240],
+                       {"items": items}, reason=f"quiet hours ({npol['quiet_start']}–{npol['quiet_end']})")
+        for w in immediate:
+            w.notified_at = now
+        return 0
+
+    ok, _ = ctx.notifier(*alert_text(immediate, base_url=npol["base_url"]), kind="early_warning")
     if not ok:
         return 0
-    now = datetime.now(timezone.utc)
-    for w in rows:
+    for w in immediate:
         w.notified_at = now
-    return len(rows)
+    return len(immediate)
 
 
 VERIFY_SYSTEM = (
@@ -1461,7 +1518,8 @@ def run_research(ctx: Context, products: list[dict], max_searches: int = 15) -> 
     return state
 
 
-def run_pass(ctx: Context, fetch=fetch_feed, force_research: bool = False, lookup=fetch_nvd) -> dict:
+def run_pass(ctx: Context, fetch=fetch_feed, force_research: bool = False, lookup=fetch_nvd,
+             from_daily_run: bool = False) -> dict:
     """Feeds abrufen, vorfiltern, neue Einträge einstufen, fällige Recherche, Prüfung beim Hersteller, neue Treffer
     melden. Liefert den gespeicherten Zustand."""
     if not _lock.acquire(blocking=False):
@@ -1589,7 +1647,7 @@ def run_pass(ctx: Context, fetch=fetch_feed, force_research: bool = False, looku
                 if ai_checks:
                     record_use(ctx, v_provider, "verify", v_model, verify_error is None, verify_error)
             s.commit()
-            state["notified"] = notify_new(ctx, s)
+            state["notified"] = notify_new(ctx, s, from_daily_run=from_daily_run)
             outcomes["verify"] = (ai_checks > 0 or "verify_error" in state, verify_error or state.get("verify_error"))
             update_health(ctx, s, state, outcomes)
             put_setting(s, STATE_KEY, state)
@@ -1631,10 +1689,22 @@ def update_health(ctx: Context, s, state: dict, outcomes: dict, now: float | Non
     new = [p for p in problems.values() if not p["alerted"]]
     resolved = [p for k, p in old.items() if k not in problems and p.get("alerted")]
     if cfg["health_alerts"] and ctx.notifier is not None and (new or resolved):
+        from .briefing import get_notify_policy, hold_for_quiet, in_quiet_hours
+        from .schedule import get_timezone
+        from zoneinfo import ZoneInfo
+
         lines = ([f"- {p['text']}" for p in new] + (["", "Resolved:"] if new and resolved else [])
                  + [f"- {p['text']}" for p in resolved])
         title = ("LabLantern: early warning has a problem" if new else "LabLantern: early warning works again")
-        ok, _ = ctx.notifier(title, "\n".join(lines) + "\n\nDetails under Early warnings.", None, kind="service")
+        body = "\n".join(lines) + "\n\nDetails under Early warnings."
+        npol = get_notify_policy(ctx)
+        now_local = datetime.fromtimestamp(ctx.clock(), ZoneInfo(get_timezone(ctx)))
+        if in_quiet_hours(npol, now_local):
+            hold_for_quiet(ctx, "service", title, body, {},
+                           reason=f"quiet hours ({npol['quiet_start']}–{npol['quiet_end']})")
+            ok = True
+        else:
+            ok, _ = ctx.notifier(title, body, None, kind="service")
         if ok:
             for p in new:
                 p["alerted"] = True
@@ -1784,15 +1854,33 @@ def _run_miss_check_body(ctx: Context, fetch=fetch_feed, advisories=fetch_ghsa) 
     gaps = [r for r in result["kev"] if r["status"] in ("missed", "late", "kev_only")]
     possible = [a for a in result["ghsa"] if a["status"] == "possible"]
     if (gaps or possible) and ctx.notifier is not None:
+        from .briefing import get_notify_policy, hold_for_quiet, in_quiet_hours, queue_for_briefing
+        from .schedule import get_timezone
+        from zoneinfo import ZoneInfo
+
         named = (("early", "warned early"), ("late", "late"), ("related", "same product without CVE"),
                  ("kev_only", "only via KEV"), ("missed", "missed"))
-        lines = [f"{len(result['kev'])} exploited issues (CISA KEV) hit your products in {MISS_WINDOW} days: "
-                 + ", ".join(f"{c[k]} {label}" for k, label in named if c[k]) + "."]
+        headline = (f"{len(result['kev'])} exploited issues (CISA KEV) hit your products in {MISS_WINDOW} days: "
+                    + ", ".join(f"{c[k]} {label}" for k, label in named if c[k]) + ".")
+        lines = [headline]
         lines += [f"- {r['cve']} {r['title']}: {r['status'].replace('_', ' ')}" for r in gaps[:20]]
         if possible:
             lines += ["", "GitHub advisories (high/critical) for packages named like your products, not seen:"]
             lines += [f"- {a['id']} {a['cve']} {', '.join(a['products'])}: {a['summary']}" for a in possible[:20]]
-        ctx.notifier("LabLantern: early warning coverage check", "\n".join(lines), None, kind="coverage")
+        npol = get_notify_policy(ctx)
+        if npol["digest_enabled"]:
+            queue_for_briefing(
+                ctx, "coverage", "Early warning coverage check", headline,
+                {"headline": headline, "gaps": gaps[:20], "possible": possible[:20]},
+                reason=f"queued for briefing ({npol['digest_time']})",
+            )
+        else:
+            now_local = datetime.fromtimestamp(ctx.clock(), ZoneInfo(get_timezone(ctx)))
+            if in_quiet_hours(npol, now_local):
+                hold_for_quiet(ctx, "coverage", "LabLantern: early warning coverage check", "\n".join(lines), {},
+                               reason=f"quiet hours ({npol['quiet_start']}–{npol['quiet_end']})")
+            else:
+                ctx.notifier("LabLantern: early warning coverage check", "\n".join(lines), None, kind="coverage")
     return result
 
 
